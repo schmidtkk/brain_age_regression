@@ -119,8 +119,8 @@ TASK3_CONFIG: Dict[str, Any] = {
     # ========================================================================
     "use_pretrained_weights": True,  # Master toggle for loading pretrained weights
     "pretrained_ckpt_paths": {
-        "t1": "ckpt/t1.ckpt",  # Path to T1 pretrained checkpoint
-        "t2": "ckpt/t2.ckpt"   # Path to T2 pretrained checkpoint
+        "t1": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt",  # Path to T1 pretrained checkpoint
+        "t2": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t2.ckpt"   # Path to T2 pretrained checkpoint
     },
     "pretrained_weight_strict": False,  # Allow partial weight loading
     "pretrained_weight_verbose": True,  # Log weight loading details

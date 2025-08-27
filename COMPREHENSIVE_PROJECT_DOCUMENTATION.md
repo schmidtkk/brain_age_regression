@@ -632,6 +632,250 @@ Total: ~7GB for all preprocessed finetuning data
 
 ---
 
+## Task 3 - Brain Age Regression: Updated Implementation Plan & Status
+
+### Current Status (August 28, 2025)
+
+#### ✅ Completed Components
+- **Training Pipeline**: Complete k-fold cross-validation training system
+- **Model Architecture**: T1/T2 fusion model with attention mechanism
+- **Data Loading**: Support for .npy format with automatic resizing
+- **Configuration**: Hard-coded parameters for reproducible results
+- **Dependencies**: All required packages installed and tested
+
+#### ⚠️ Known Issues & Missing Components
+- **Patch Size Mismatch**: Data dimensions are ~278×210×24, configured for 256×256×32
+- **Inference Missing**: No inference code for NIfTI (.nii.gz) input
+- **Data Format**: Training uses .npy, inference needs .nii.gz support
+- **Output Location**: Inference should be in `/data/weidong/fomo_finetune/fomo-task3`
+
+#### 🔧 Recent Changes Made
+- Updated patch size to 256×256×24 to match actual data dimensions
+- Added volume resizing functionality to dataset
+- Fixed PYTHONPATH issues in training script
+- Corrected GPU/device configuration mismatches
+- Copied missing `aggregate_kfold_results.py` utility
+
+### Next Steps Implementation Plan
+
+#### Phase 1: Configuration & Data Alignment
+**Goal**: Ensure training configuration matches intended 256×256×32 patch size
+
+##### 1.1 Revert Patch Size Configuration
+- **File**: `task3/config/task3_config.py`
+- **Change**: Update `patch_size` and `target_size` back to `[256, 256, 32]`
+- **File**: `task3/config/hyperparameters.py`
+- **Change**: Update `patch_size` and `target_size` back to `[256, 256, 32]`
+- **File**: `run_fomo3_finetune_256_kfold_enhanced.sh`
+- **Change**: Update `--patch_size` argument to `256,256,32`
+
+##### 1.2 Update Validation Functions
+- **File**: `task3/config/task3_config.py`
+- **Change**: Update `validate_task3_config()` to expect `[256, 256, 32]`
+
+##### 1.3 Enhance Data Resizing
+- **File**: `task3/data/task3_dataset.py`
+- **Change**: Improve `_resize_volume()` method to handle different input sizes
+- **Add**: Better interpolation methods for medical imaging
+- **Add**: Cropping/padding options for consistent 256×256×32 output
+
+#### Phase 2: Inference System Development
+**Goal**: Create compact inference system for NIfTI input
+
+##### 2.1 Create Inference Directory Structure
+```
+task3/inference/
+├── __init__.py
+├── inference_utils.py      # Core inference utilities
+└── run_inference.py       # Main inference script
+```
+
+##### 2.2 Develop Inference Utilities (`inference_utils.py`)
+**Core Functions Needed:**
+- `load_nifti_pair(t1_path, t2_path)` - Load and preprocess NIfTI files
+- `preprocess_for_inference(volume, target_size=[256,256,32])` - Resize and normalize
+- `load_trained_model(checkpoint_path, device)` - Load trained model
+- `run_inference_batch(model, t1_batch, t2_batch, device)` - Batch inference
+- `postprocess_predictions(predictions, age_mean, age_std)` - Denormalize predictions
+- `save_results(predictions, output_path, subject_ids)` - Save CSV results
+
+**Key Features:**
+- Support both single subject and batch processing
+- Automatic preprocessing (cropping, resizing, normalization)
+- GPU acceleration support
+- Memory-efficient processing for large volumes
+- Comprehensive error handling and logging
+
+##### 2.3 Create Main Inference Script (`run_inference.py`)
+**Command Line Interface:**
+```bash
+python run_inference.py \
+    --data_dir /path/to/nifti/data \
+    --checkpoint_path /path/to/model.ckpt \
+    --output_dir /path/to/results \
+    --batch_size 4 \
+    --device cuda
+```
+
+**Features:**
+- Automatic data discovery (find T1/T2 pairs)
+- Progress tracking for batch processing
+- Configurable output formats (CSV, JSON)
+- Quality control metrics
+- Memory usage monitoring
+
+##### 2.4 Data Format Handling
+**NIfTI Processing Pipeline:**
+1. Load NIfTI files using nibabel
+2. Extract 3D volumes
+3. Apply preprocessing (cropping, resizing to 256×256×32)
+4. Normalize intensities (z-score or robust normalization)
+5. Convert to PyTorch tensors
+6. Run model inference
+7. Denormalize predictions
+8. Save results
+
+#### Phase 3: Integration & Testing
+**Goal**: Ensure training and inference work seamlessly
+
+##### 3.1 Update Training Script
+- **File**: `run_fomo3_finetune_256_kfold_enhanced.sh`
+- **Add**: Option to export model for inference after training
+- **Add**: Validation of exported model with inference pipeline
+
+##### 3.2 Create Data Format Bridge
+- **Add**: Utility to convert between .npy (training) and .nii.gz (inference)
+- **Add**: Consistency checks between training and inference preprocessing
+
+##### 3.3 Comprehensive Testing
+- **Unit Tests**: Test all inference components
+- **Integration Tests**: End-to-end training → inference pipeline
+- **Performance Tests**: Memory usage, inference speed
+- **Accuracy Tests**: Compare predictions on same data in different formats
+
+#### Phase 4: Documentation & Deployment
+**Goal**: Complete documentation and deployment-ready system
+
+##### 4.1 Update Documentation
+- **File**: `task3/README.md`
+- **Add**: Inference usage instructions
+- **Add**: Data format requirements
+- **Add**: Troubleshooting guide
+
+##### 4.2 Create Deployment Scripts
+- **File**: `task3/inference/deploy_inference.sh`
+- **Purpose**: Automated deployment to `/data/weidong/fomo_finetune/fomo-task3`
+- **Features**: Environment setup, dependency installation, model download
+
+##### 4.3 Performance Optimization
+- **Optimize**: Model loading and inference speed
+- **Add**: Batch processing for multiple subjects
+- **Optimize**: Memory usage for large datasets
+
+### Technical Specifications
+
+#### Data Format Requirements
+
+##### Training Data (.npy format)
+- **Location**: `/data/weidong/fomo-finetune/Task003_FOMO3_fusion/`
+- **Structure**: Subject directories with `T1.npy`, `T2.npy`, `label.txt`
+- **Dimensions**: Variable (will be resized to 256×256×32)
+- **Labels**: Age values in text files
+
+##### Inference Data (.nii.gz format)
+- **Location**: `/data/weidong/fomo_finetune/fomo-task3/data/`
+- **Structure**: Subject directories with `T1.nii.gz`, `T2.nii.gz`
+- **Dimensions**: Variable (will be resized to 256×256×32)
+- **Output**: CSV file with subject IDs and predicted ages
+
+#### Model Specifications
+- **Architecture**: UNet-XL with attention fusion
+- **Input**: Dual modality (T1, T2) 256×256×32 volumes
+- **Output**: Single age prediction (years)
+- **Normalization**: Z-score with μ=61.87, σ=15.09
+
+#### Performance Targets
+- **Training**: 5-fold CV, 100 epochs, batch size 1, ~2-3 hours per fold
+- **Inference**: < 5 seconds per subject, support for batch processing
+- **Memory**: < 8GB GPU memory for training, < 4GB for inference
+
+### Risk Assessment & Mitigations
+
+#### High Risk Items
+1. **Data Format Conversion**: NIfTI → tensor preprocessing must match training
+2. **Memory Constraints**: 256×256×32 volumes may exceed GPU memory limits
+3. **Model Compatibility**: Exported model must work with inference pipeline
+
+#### Mitigation Strategies
+1. **Preprocessing Validation**: Create test suite comparing training vs inference preprocessing
+2. **Memory Optimization**: Implement gradient checkpointing, smaller batch sizes
+3. **Model Export**: Standardize checkpoint format and loading procedure
+
+### Success Criteria
+
+#### Training Pipeline
+- [ ] Successfully runs 5-fold cross-validation
+- [ ] Achieves reasonable validation metrics (MAE < 5 years, corr > 0.7)
+- [ ] Exports working model checkpoint
+
+#### Inference Pipeline
+- [ ] Processes NIfTI files correctly
+- [ ] Produces age predictions in expected format
+- [ ] Handles edge cases (missing files, corrupted data)
+- [ ] Performance meets targets (< 5 sec/subject)
+
+#### Integration
+- [ ] Training and inference produce consistent results
+- [ ] Documentation is complete and accurate
+- [ ] System is deployment-ready
+
+### Timeline Estimate
+
+#### Phase 1 (Configuration): 2-3 hours
+#### Phase 2 (Inference): 8-12 hours
+#### Phase 3 (Integration): 4-6 hours
+#### Phase 4 (Documentation): 2-3 hours
+
+**Total Estimated Time**: 16-24 hours
+
+### Dependencies & Requirements
+
+#### Software Requirements
+- PyTorch >= 2.0
+- Lightning >= 2.1.4
+- nibabel >= 4.0
+- numpy >= 1.23
+- scipy >= 1.9
+- pandas >= 1.5
+- scikit-learn >= 1.2
+
+#### Hardware Requirements
+- **Training**: GPU with >= 8GB VRAM (preferably 16GB+)
+- **Inference**: GPU with >= 4GB VRAM or CPU-only option
+- **Storage**: Sufficient space for data and checkpoints
+
+---
+
+**Document Version**: 1.1
+**Last Updated**: August 28, 2025
+**Next Review**: After Phase 1 completion
+
+---
+
+### Action Items for Review
+
+Please review this plan and provide approval to proceed with implementation. Key decisions needed:
+
+1. **Patch Size**: Confirm 256×256×32 is the desired final configuration
+2. **Inference Location**: Confirm `/data/weidong/fomo_finetune/fomo-task3` is correct
+3. **Data Format**: Confirm NIfTI support is required for inference
+4. **Complexity Level**: Confirm simple 2-file structure is acceptable
+5. **Timeline**: Confirm estimated timeline is reasonable
+
+**Ready for your approval to begin implementation.**
+
+---
+
 ## Conclusion
 
 The FOMO 2025 implementation represents a comprehensive, production-ready system for multi-task medical image analysis. Key achievements include:

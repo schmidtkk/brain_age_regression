@@ -261,6 +261,10 @@ class Task3Dataset(Dataset):
         t1_data = self._load_modality(sample["t1_path"], sample["format"])
         t2_data = self._load_modality(sample["t2_path"], sample["format"])
         
+        # Resize data to match expected patch size if necessary
+        t1_data = self._resize_volume(t1_data, self.patch_size)
+        t2_data = self._resize_volume(t2_data, self.patch_size)
+        
         # Load label
         label = self._load_label(sample["label_path"])
         
@@ -323,6 +327,86 @@ class Task3Dataset(Dataset):
         except (ValueError, FileNotFoundError):
             # Fallback to numpy load
             return float(np.loadtxt(label_path))
+    
+    def _resize_volume(self, volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
+        """
+        Resize volume to target size using interpolation.
+        Note: Volume is already normalized from stage 1 preprocessing, so no additional normalization applied.
+        
+        Args:
+            volume: Input volume array
+            target_size: Target size (D, H, W)
+            
+        Returns:
+            Resized volume array
+        """
+        import scipy.ndimage
+        
+        current_size = np.array(volume.shape)
+        target_size = np.array(target_size)
+        
+        if np.array_equal(current_size, target_size):
+            return volume
+        
+        # Calculate zoom factors for resizing
+        zoom_factors = target_size.astype(float) / current_size.astype(float)
+        
+        # Resize using spline interpolation (order 3 for cubic)
+        resized = scipy.ndimage.zoom(volume, zoom_factors, order=3, mode='nearest')
+        
+        # Handle any slight size differences due to floating point precision
+        actual_size = np.array(resized.shape)
+        size_diff = target_size - actual_size
+        
+        if np.any(size_diff != 0):
+            # Pad or crop to exact target size
+            pad_width = []
+            crop_slices = []
+            
+            for i, diff in enumerate(size_diff):
+                if diff > 0:
+                    # Need to pad
+                    pad_before = diff // 2
+                    pad_after = diff - pad_before
+                    pad_width.append((pad_before, pad_after))
+                    crop_slices.append(slice(None))
+                elif diff < 0:
+                    # Need to crop
+                    crop_before = (-diff) // 2
+                    crop_after = -diff - crop_before
+                    pad_width.append((0, 0))
+                    crop_slices.append(slice(crop_before, actual_size[i] - crop_after))
+                else:
+                    pad_width.append((0, 0))
+                    crop_slices.append(slice(None))
+            
+            if np.any(size_diff > 0):
+                # Apply padding
+                resized = np.pad(resized, pad_width, mode='constant', constant_values=0)
+            
+            if np.any(size_diff < 0):
+                # Apply cropping
+                resized = resized[tuple(crop_slices)]
+        
+        print(f"   Resized volume from {current_size} to {resized.shape} (target: {target_size})")
+        return resized
+    
+    def _zscore_normalize(self, volume: np.ndarray) -> np.ndarray:
+        """
+        Apply z-score normalization to match inference pipeline.
+        
+        Args:
+            volume: Input volume array
+            
+        Returns:
+            Z-score normalized volume array
+        """
+        mean_val = np.mean(volume)
+        std_val = np.std(volume)
+        if std_val > 0:
+            return (volume - mean_val) / std_val
+        else:
+            return volume - mean_val
     
     def get_sample_info(self, idx: int) -> Dict[str, str]:
         """Get information about a specific sample."""

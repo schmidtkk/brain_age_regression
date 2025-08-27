@@ -3,6 +3,32 @@
 ## Overview
 This guide explains how to run Task 3 (Brain Age Regression) training using the components in this folder.
 
+## Current Status (August 28, 2025)
+
+### ✅ Completed Components
+- **Training Pipeline**: Complete k-fold cross-validation training system
+- **Model Architecture**: T1/T2 fusion model with attention mechanism
+- **Data Loading**: Support for .npy format with automatic resizing
+- **Configuration**: Hard-coded parameters for reproducible results
+- **Dependencies**: All required packages installed and tested
+
+### ⚠️ Known Issues & Missing Components
+- **Patch Size Mismatch**: Data dimensions are ~278×210×24, configured for 256×256×32
+- **Inference Missing**: No inference code for NIfTI (.nii.gz) input
+- **Data Format**: Training uses .npy, inference needs .nii.gz support
+- **Output Location**: Inference should be in `/data/weidong/fomo_finetune/fomo-task3`
+
+### 📋 Implementation Plan Status
+**Ready for Review** - Comprehensive plan created for:
+1. **Phase 1**: Configuration & Data Alignment (256×256×32 patch size)
+2. **Phase 2**: Inference System Development (NIfTI support)
+3. **Phase 3**: Integration & Testing
+4. **Phase 4**: Documentation & Deployment
+
+**Next Action**: Awaiting user approval to begin implementation.
+
+See `TASK3_IMPLEMENTATION_PLAN.md` for detailed specifications.
+
 ## Quick Start
 
 ### 1. Run K-Fold Cross-Validation (Recommended)
