@@ -247,21 +247,21 @@ LOGGING_HYPERPARAMS = {
 # =============================================================================
 
 TASK3_HYPERPARAMS = {
-    "model": MODEL_HYPERPARAMS,
-    "training": TRAINING_HYPERPARAMS,
-    "data": DATA_HYPERPARAMS,
-    "validation": VALIDATION_HYPERPARAMS,
-    "loss": LOSS_HYPERPARAMS,
-    "checkpoint": CHECKPOINT_HYPERPARAMS,
-    "hardware": HARDWARE_HYPERPARAMS,
-    "logging": LOGGING_HYPERPARAMS,
+    "MODEL_HYPERPARAMS": MODEL_HYPERPARAMS,
+    "TRAINING_HYPERPARAMS": TRAINING_HYPERPARAMS,
+    "DATA_HYPERPARAMS": DATA_HYPERPARAMS,
+    "VALIDATION_HYPERPARAMS": VALIDATION_HYPERPARAMS,
+    "LOSS_HYPERPARAMS": LOSS_HYPERPARAMS,
+    "CHECKPOINT_HYPERPARAMS": CHECKPOINT_HYPERPARAMS,
+    "HARDWARE_HYPERPARAMS": HARDWARE_HYPERPARAMS,
+    "LOGGING_HYPERPARAMS": LOGGING_HYPERPARAMS,
 }
 
 # =============================================================================
 # VALIDATION FUNCTIONS
 # =============================================================================
 
-def validate_hyperparameters(hyperparams: Dict[str, Any]) -> bool:
+def validate_hyperparameters(hyperparams: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """
     Validate that all hyperparameters are within acceptable ranges.
     
@@ -269,35 +269,60 @@ def validate_hyperparameters(hyperparams: Dict[str, Any]) -> bool:
         hyperparams: Complete hyperparameter dictionary
         
     Returns:
-        True if validation passes
-        
-    Raises:
-        ValueError: If validation fails with specific details
+        Tuple of (is_valid, errors_list)
     """
-    # Validate learning rates
-    if hyperparams["training"]["learning_rate"] <= 0:
-        raise ValueError("Learning rate must be positive")
+    errors = []
     
-    if hyperparams["training"]["weight_decay"] < 0:
-        raise ValueError("Weight decay must be non-negative")
-    
-    # Validate patch size
-    patch_size = hyperparams["data"]["patch_size"]
-    if len(patch_size) != 3:
-        raise ValueError("Patch size must have 3 dimensions")
-    
-    if any(size <= 0 for size in patch_size):
-        raise ValueError("All patch dimensions must be positive")
-    
-    # Validate k-folds
-    if hyperparams["validation"]["k_folds"] < 2:
-        raise ValueError("K-folds must be at least 2")
-    
-    # Validate age normalization
-    if hyperparams["loss"]["age_std"] <= 0:
-        raise ValueError("Age standard deviation must be positive")
-    
-    return True
+    try:
+        # Validate learning rates
+        if hyperparams["TRAINING_HYPERPARAMS"]["learning_rate"] <= 0:
+            errors.append("Learning rate must be positive")
+        
+        if hyperparams["TRAINING_HYPERPARAMS"]["weight_decay"] < 0:
+            errors.append("Weight decay must be non-negative")
+        
+        # Validate patch size
+        patch_size = hyperparams["DATA_HYPERPARAMS"]["patch_size"]
+        if len(patch_size) != 3:
+            errors.append("Patch size must have 3 dimensions")
+        
+        if any(size <= 0 for size in patch_size):
+            errors.append("All patch dimensions must be positive")
+        
+        # Validate k-folds
+        if hyperparams["VALIDATION_HYPERPARAMS"]["k_folds"] < 2:
+            errors.append("K-folds must be at least 2")
+        
+        # Validate age normalization
+        if hyperparams["LOSS_HYPERPARAMS"]["age_std"] <= 0:
+            errors.append("Age standard deviation must be positive")
+        
+        # Validate model parameters
+        if hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["starting_filters"] <= 0:
+            errors.append("Starting filters must be positive")
+        
+        if hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["max_filters"] <= 0:
+            errors.append("Max filters must be positive")
+        
+        # Check required categories exist
+        required_categories = [
+            "MODEL_HYPERPARAMS", "TRAINING_HYPERPARAMS", "DATA_HYPERPARAMS",
+            "VALIDATION_HYPERPARAMS", "LOSS_HYPERPARAMS", "CHECKPOINT_HYPERPARAMS",
+            "HARDWARE_HYPERPARAMS", "LOGGING_HYPERPARAMS"
+        ]
+        
+        for category in required_categories:
+            if category not in hyperparams:
+                errors.append(f"Missing required category: {category}")
+        
+        return len(errors) == 0, errors
+        
+    except KeyError as e:
+        errors.append(f"Missing hyperparameter key: {e}")
+        return False, errors
+    except Exception as e:
+        errors.append(f"Validation error: {e}")
+        return False, errors
 
 def get_task3_hyperparams() -> Dict[str, Any]:
     """
@@ -309,8 +334,11 @@ def get_task3_hyperparams() -> Dict[str, Any]:
     Raises:
         ValueError: If validation fails
     """
-    hyperparams = TASK3_HYPERPARAMS.copy()
-    validate_hyperparameters(hyperparams)
+    import copy
+    hyperparams = copy.deepcopy(TASK3_HYPERPARAMS)  # Use deep copy to avoid mutations
+    is_valid, errors = validate_hyperparameters(hyperparams)
+    if not is_valid:
+        raise ValueError(f"Hyperparameter validation failed: {errors}")
     return hyperparams
 
 # =============================================================================

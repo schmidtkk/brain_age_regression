@@ -11,7 +11,8 @@ Key Changes:
 - Simplified configuration structure
 """
 
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Tuple, List
+import os
 
 # =============================================================================
 # TASK 3 CONFIGURATION
@@ -114,12 +115,15 @@ TASK3_CONFIG: Dict[str, Any] = {
     "tta_offset_frac": 0.2,  # Reduced from current implementation
     
     # ========================================================================
-    # Model Checkpoint Configuration
+    # Pretrained Weights Configuration
     # ========================================================================
-    "checkpoint_monitor": "val/mae",
-    "checkpoint_mode": "min",  # Lower MAE is better
-    "save_top_k": 3,
-    "save_last": True,
+    "use_pretrained_weights": True,  # Master toggle for loading pretrained weights
+    "pretrained_ckpt_paths": {
+        "t1": "ckpt/t1.ckpt",  # Path to T1 pretrained checkpoint
+        "t2": "ckpt/t2.ckpt"   # Path to T2 pretrained checkpoint
+    },
+    "pretrained_weight_strict": False,  # Allow partial weight loading
+    "pretrained_weight_verbose": True,  # Log weight loading details
     
     # ========================================================================
     # Early Stopping Configuration
@@ -149,7 +153,7 @@ TASK3_CONFIG: Dict[str, Any] = {
 # VALIDATION FUNCTIONS
 # =============================================================================
 
-def validate_task3_config(config: Dict[str, Any]) -> bool:
+def validate_task3_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """
     Validate that the Task 3 configuration is correct and complete.
     
@@ -157,47 +161,59 @@ def validate_task3_config(config: Dict[str, Any]) -> bool:
         config: Configuration dictionary to validate
         
     Returns:
-        True if configuration is valid, False otherwise
-        
-    Raises:
-        ValueError: If configuration is invalid with specific error details
+        Tuple of (is_valid, errors_list)
     """
-    required_keys = [
-        "task_name", "task_type", "modalities", "model_architecture",
-        "fusion_type", "patch_size", "target_spacing", "loss_type"
-    ]
+    errors = []
     
-    # Check required keys
-    for key in required_keys:
-        if key not in config:
-            raise ValueError(f"Missing required configuration key: {key}")
-    
-    # Validate modalities
-    if config["modalities"] != ("T1", "T2"):
-        raise ValueError("Task 3 must have exactly T1 and T2 modalities")
-    
-    # Validate task type
-    if config["task_type"] != "regression":
-        raise ValueError("Task 3 must be regression task")
-    
-    # Validate model architecture
-    if config["model_architecture"] != "unet_xl":
-        raise ValueError("Task 3 must use UNet-XL architecture")
-    
-    # Validate fusion type
-    if config["fusion_type"] != "attention":
-        raise ValueError("Task 3 must use attention fusion")
-    
-    # Validate patch size
-    expected_patch_size = [256, 256, 32]
-    if config["patch_size"] != expected_patch_size:
-        raise ValueError(f"Task 3 patch size must be {expected_patch_size}")
-    
-    # Validate loss type
-    if config["loss_type"] != "mae":
-        raise ValueError("Task 3 must use MAE loss for regression")
-    
-    return True
+    try:
+        required_keys = [
+            "task_name", "task_type", "modalities", "model_architecture",
+            "fusion_type", "patch_size", "target_spacing", "loss_type"
+        ]
+        
+        # Check required keys
+        for key in required_keys:
+            if key not in config:
+                errors.append(f"Missing required configuration key: {key}")
+        
+        # Validate modalities
+        if config.get("modalities") != ("T1", "T2"):
+            errors.append("Task 3 must have exactly T1 and T2 modalities")
+        
+        # Validate task type
+        if config.get("task_type") != "regression":
+            errors.append("Task 3 must be regression task")
+        
+        # Validate model architecture
+        if config.get("model_architecture") != "unet_xl":
+            errors.append("Task 3 must use UNet-XL architecture")
+        
+        # Validate fusion type
+        if config.get("fusion_type") != "attention":
+            errors.append("Task 3 must use attention fusion")
+        
+        # Validate patch size
+        expected_patch_size = [256, 256, 32]
+        if config.get("patch_size") != expected_patch_size:
+            errors.append(f"Task 3 patch size must be {expected_patch_size}")
+        
+        # Validate pretrained weights configuration
+        if config.get("use_pretrained_weights", False):
+            pretrained_paths = config.get("pretrained_ckpt_paths", {})
+            if not isinstance(pretrained_paths, dict):
+                errors.append("pretrained_ckpt_paths must be a dictionary")
+            else:
+                for modality, path in pretrained_paths.items():
+                    if not isinstance(path, str):
+                        errors.append(f"Pretrained path for {modality} must be a string")
+                    elif config.get("use_pretrained_weights") and not os.path.exists(path):
+                        errors.append(f"Pretrained checkpoint not found: {path}")
+        
+        return len(errors) == 0, errors
+        
+    except Exception as e:
+        errors.append(f"Configuration validation error: {e}")
+        return False, errors
 
 def get_task3_config() -> Dict[str, Any]:
     """
@@ -209,8 +225,11 @@ def get_task3_config() -> Dict[str, Any]:
     Raises:
         ValueError: If configuration validation fails
     """
-    config = TASK3_CONFIG.copy()
-    validate_task3_config(config)
+    import copy
+    config = copy.deepcopy(TASK3_CONFIG)  # Use deep copy to avoid mutations
+    is_valid, errors = validate_task3_config(config)
+    if not is_valid:
+        raise ValueError(f"Task 3 configuration validation failed: {errors}")
     return config
 
 # =============================================================================

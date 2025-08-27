@@ -16,12 +16,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Dict, Any, Optional, Tuple
+import os
+import logging
 
 # Import the existing attention fusion module
 import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
 from src.models.fusion.attention_fusion import AttentionFusion3D
+
+# Import pretrained weight loading utility
+sys.path.append(os.path.join(os.path.dirname(__file__), '..', '..'))
+from src.utils.utils import load_pretrained_weights
 
 # Import configuration
 import sys
@@ -76,17 +82,17 @@ class Task3FusionModel(nn.Module):
         # T1 Encoder (fixed architecture)
         self.t1_encoder = self._create_unet_xl_encoder(
             input_channels=1,  # Single T1 channel
-            starting_filters=hyperparams["model"]["unet_xl"]["starting_filters"],
-            max_filters=hyperparams["model"]["unet_xl"]["max_filters"],
-            depth=hyperparams["model"]["unet_xl"]["depth"]
+            starting_filters=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["starting_filters"],
+            max_filters=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["max_filters"],
+            depth=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["depth"]
         )
         
         # T2 Encoder (fixed architecture)
         self.t2_encoder = self._create_unet_xl_encoder(
             input_channels=1,  # Single T2 channel
-            starting_filters=hyperparams["model"]["unet_xl"]["starting_filters"],
-            max_filters=hyperparams["model"]["unet_xl"]["max_filters"],
-            depth=hyperparams["model"]["unet_xl"]["depth"]
+            starting_filters=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["starting_filters"],
+            max_filters=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["max_filters"],
+            depth=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["depth"]
         )
         
         # ========================================================================
@@ -94,11 +100,11 @@ class Task3FusionModel(nn.Module):
         # ========================================================================
         
         # Get fusion hyperparameters
-        fusion_params = hyperparams["model"]["attention_fusion"]
+        fusion_params = hyperparams["MODEL_HYPERPARAMS"]["attention_fusion"]
         
         # Create attention fusion layer
         self.fusion = AttentionFusion3D(
-            channels=hyperparams["model"]["unet_xl"]["max_filters"],
+            channels=hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["max_filters"],
             num_modalities=self.num_modalities,
             use_gamma=fusion_params["use_gamma"],
             use_null_token=fusion_params["use_null_token"],
@@ -110,10 +116,10 @@ class Task3FusionModel(nn.Module):
         # ========================================================================
         
         # Get regression head hyperparameters
-        reg_params = hyperparams["model"]["regression_head"]
+        reg_params = hyperparams["MODEL_HYPERPARAMS"]["regression_head"]
         
         # Calculate input features from fusion output
-        fusion_output_channels = hyperparams["model"]["unet_xl"]["max_filters"]
+        fusion_output_channels = hyperparams["MODEL_HYPERPARAMS"]["unet_xl"]["max_filters"]
         
         # Build regression head layers
         layers = []
@@ -151,11 +157,18 @@ class Task3FusionModel(nn.Module):
         
         self._initialize_weights()
         
+        # ========================================================================
+        # PRETRAINED WEIGHT LOADING
+        # ========================================================================
+        
+        self._load_pretrained_weights()
+        
         print(f"✅ Task 3 Fusion Model initialized successfully!")
         print(f"   Modalities: {config['modalities']}")
         print(f"   Patch Size: {config['patch_size']}")
         print(f"   Fusion Type: {config['fusion_type']}")
         print(f"   Age Normalization: μ={self.age_mean}, σ={self.age_std}")
+        print(f"   Pretrained Weights: {'Enabled' if config.get('use_pretrained_weights', False) else 'Disabled'}")
     
     def _validate_config(self):
         """Validate that the configuration is correct for Task 3."""
@@ -241,6 +254,166 @@ class Task3FusionModel(nn.Module):
                 nn.init.constant_(module.weight, 1)
                 nn.init.constant_(module.bias, 0)
     
+    def _load_pretrained_weights(self):
+        """
+        Load pretrained weights for T1/T2 encoders if enabled.
+        
+        This method loads pretrained checkpoints for each modality and transfers
+        the weights to the corresponding encoders in the fusion model.
+        """
+        if not self.config.get("use_pretrained_weights", False):
+            if self.config.get("pretrained_weight_verbose", True):
+                print("ℹ️  Pretrained weights disabled - using random initialization")
+            return
+        
+        pretrained_paths = self.config.get("pretrained_ckpt_paths", {})
+        if not pretrained_paths:
+            print("⚠️  No pretrained checkpoint paths specified")
+            return
+        
+        print("🔄 Loading pretrained weights for Task 3 encoders...")
+        
+        # Load pretrained weights for each modality
+        for modality, ckpt_path in pretrained_paths.items():
+            if not os.path.exists(ckpt_path):
+                print(f"⚠️  Pretrained checkpoint not found: {ckpt_path}")
+                continue
+            
+            try:
+                # Load checkpoint
+                checkpoint = load_pretrained_weights(ckpt_path, compile_flag=False)
+                state_dict = checkpoint.get('state_dict', checkpoint)
+                
+                # Transfer weights to appropriate encoder
+                success_count = self._transfer_weights_to_encoder(
+                    state_dict, modality, 
+                    strict=self.config.get("pretrained_weight_strict", False)
+                )
+                
+                if self.config.get("pretrained_weight_verbose", True):
+                    total_params = len(state_dict)
+                    success_rate = (success_count / total_params * 100) if total_params > 0 else 0
+                    print(f"✅ Loaded {success_count}/{total_params} weights for {modality.upper()} "
+                          f"({success_rate:.1f}% success rate)")
+                
+            except Exception as e:
+                print(f"❌ Failed to load pretrained weights for {modality.upper()}: {e}")
+                continue
+        
+        print("✅ Pretrained weight loading completed")
+    
+    def _transfer_weights_to_encoder(self, state_dict: Dict[str, torch.Tensor], 
+                                   modality: str, strict: bool = False) -> int:
+        """
+        Transfer pretrained weights to the specified encoder.
+        
+        Args:
+            state_dict: State dictionary from pretrained checkpoint
+            modality: Target modality ('t1' or 't2')
+            strict: Whether to require exact key matching
+            
+        Returns:
+            Number of successfully transferred weights
+        """
+        # Get target encoder
+        if modality.lower() == 't1':
+            target_encoder = self.t1_encoder
+            encoder_name = "T1 Encoder"
+        elif modality.lower() == 't2':
+            target_encoder = self.t2_encoder
+            encoder_name = "T2 Encoder"
+        else:
+            print(f"⚠️  Unknown modality: {modality}")
+            return 0
+        
+        # Create mapping from checkpoint keys to encoder keys
+        key_mapping = self._create_checkpoint_key_mapping()
+        
+        # Prepare state dict for loading
+        mapped_state_dict = {}
+        success_count = 0
+        
+        for ckpt_key, param in state_dict.items():
+            # Only process encoder weights
+            if not ckpt_key.startswith("model.encoder."):
+                continue
+            
+            # Map checkpoint key to encoder key
+            encoder_key = key_mapping.get(ckpt_key)
+            if encoder_key is None:
+                if strict:
+                    print(f"⚠️  No mapping found for checkpoint key: {ckpt_key}")
+                continue
+            
+            # Check if target parameter exists and has compatible shape
+            target_param = getattr(target_encoder, encoder_key, None)
+            if target_param is None:
+                if strict:
+                    print(f"⚠️  Target parameter not found: {encoder_key}")
+                continue
+            
+            if param.shape != target_param.shape:
+                if strict:
+                    print(f"⚠️  Shape mismatch for {encoder_key}: "
+                          f"checkpoint {param.shape} vs target {target_param.shape}")
+                continue
+            
+            # Add to mapped state dict
+            mapped_state_dict[encoder_key] = param
+            success_count += 1
+        
+        # Load the mapped weights
+        if mapped_state_dict:
+            try:
+                missing_keys, unexpected_keys = target_encoder.load_state_dict(
+                    mapped_state_dict, strict=False
+                )
+                
+                if self.config.get("pretrained_weight_verbose", True):
+                    if missing_keys:
+                        print(f"   ℹ️  {len(missing_keys)} target keys had no pretrained weights")
+                    if unexpected_keys:
+                        print(f"   ℹ️  {len(unexpected_keys)} checkpoint keys were not used")
+                        
+            except Exception as e:
+                print(f"❌ Error loading weights to {encoder_name}: {e}")
+                return 0
+        
+        return success_count
+    
+    def _create_checkpoint_key_mapping(self) -> Dict[str, str]:
+        """
+        Create mapping from checkpoint keys to encoder parameter names.
+        
+        Returns:
+            Dictionary mapping checkpoint keys to encoder parameter paths
+        """
+        # This mapping is based on the checkpoint structure observed:
+        # checkpoint keys: model.encoder.layer_name.param_name
+        # encoder keys: layer_name.param_name
+        
+        return {
+            # Input convolution
+            "model.encoder.in_conv.conv1.conv.weight": "input_conv.weight",
+            "model.encoder.in_conv.conv1.conv.bias": "input_conv.bias",
+            "model.encoder.in_conv.conv1.norm.weight": "input_conv_norm.weight", 
+            "model.encoder.in_conv.conv1.norm.bias": "input_conv_norm.bias",
+            
+            # Encoder layers (simplified mapping for our SimpleUNetXLEncoder)
+            "model.encoder.encoder_conv1.conv1.conv.weight": "encoder_layers.0.0.weight",
+            "model.encoder.encoder_conv1.conv1.conv.bias": "encoder_layers.0.0.bias",
+            "model.encoder.encoder_conv1.conv1.norm.weight": "encoder_layers.0.1.weight",
+            "model.encoder.encoder_conv1.conv1.norm.bias": "encoder_layers.0.1.bias",
+            "model.encoder.encoder_conv1.conv2.conv.weight": "encoder_layers.0.2.weight",
+            "model.encoder.encoder_conv1.conv2.conv.bias": "encoder_layers.0.2.bias",
+            "model.encoder.encoder_conv1.conv2.norm.weight": "encoder_layers.0.3.weight",
+            "model.encoder.encoder_conv1.conv2.norm.bias": "encoder_layers.0.3.bias",
+            
+            # Final convolution
+            "model.encoder.final_conv.conv.weight": "final_conv.weight",
+            "model.encoder.final_conv.conv.bias": "final_conv.bias",
+        }
+    
     def forward(self, t1_input: torch.Tensor, t2_input: torch.Tensor) -> torch.Tensor:
         """
         Forward pass through the Task 3 fusion model.
@@ -302,7 +475,7 @@ class Task3FusionModel(nn.Module):
         
         # Global average pooling to get single age value per sample
         age_prediction = F.adaptive_avg_pool3d(age_prediction, (1, 1, 1))  # [B, 1, 1, 1, 1]
-        age_prediction = age_prediction.squeeze(-1).squeeze(-1).squeeze(-1)  # [B, 1]
+        age_prediction = age_prediction.squeeze(-1).squeeze(-1).squeeze(-1).squeeze(-1)  # [B]
         
         # ========================================================================
         # AGE DENORMALIZATION (if normalization was applied during training)
@@ -333,19 +506,31 @@ class Task3FusionModel(nn.Module):
             "age_normalization": self.age_normalization,
             "age_mean": self.age_mean,
             "age_std": self.age_std,
+            "pretrained_weights_enabled": self.config.get("use_pretrained_weights", False),
+            "pretrained_ckpt_paths": self.config.get("pretrained_ckpt_paths", {}),
         }
 
 
-def create_task3_fusion_model(config: Optional[Dict[str, Any]] = None) -> Task3FusionModel:
+def create_task3_fusion_model(config: Optional[Dict[str, Any]] = None, 
+                             use_pretrained: Optional[bool] = None) -> Task3FusionModel:
     """
     Factory function to create a Task 3 fusion model.
     
     Args:
         config: Optional configuration dictionary
+        use_pretrained: Optional override for pretrained weight loading
         
     Returns:
         Initialized Task3FusionModel
     """
+    if config is None:
+        config = get_task3_config()
+    
+    # Override pretrained setting if specified
+    if use_pretrained is not None:
+        config = config.copy()  # Don't modify original config
+        config["use_pretrained_weights"] = use_pretrained
+    
     return Task3FusionModel(config)
 
 

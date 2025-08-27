@@ -28,7 +28,7 @@ import sys
 import os
 sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 from config import get_task3_config, get_task3_hyperparams
-from task3_dataset import Task3Dataset, create_task3_dataset
+from .task3_dataset import Task3Dataset, create_task3_dataset
 
 
 class Task3DataModule(L.LightningDataModule):

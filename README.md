@@ -1,131 +1,214 @@
-# Task 3 Refactoring Project
+# Task 3 - Brain Age Regression Training Guide
 
 ## Overview
+This guide explains how to run Task 3 (Brain Age Regression) training using the components in this folder.
 
-This project refactors the existing Task 3 (Brain Age Regression) implementation from the main `src/` directory into a dedicated `task3/` folder. The refactoring addresses several critical issues identified in the current implementation:
+## Quick Start
 
-## 🚨 **Current Issues**
-
-### 1. **K-Fold Implementation Problems**
-- Incorrect dataset splitting logic
-- Not true k-fold cross-validation
-- Results in unreliable model evaluation
-
-### 2. **TTA Mismatch**
-- Test-time augmentation exceeds training augmentation scope
-- Inconsistent between training and inference
-- May lead to performance degradation
-
-### 3. **Complex Model Architecture**
-- Dynamic model loading with complex parameters
-- Fusion mode/type parameters that are hard to manage
-- Overly complex initialization process
-
-### 4. **Data Format Inconsistency**
-- Training uses `.npy` files
-- Inference expects `.nii.gz` files
-- No validation between preprocessing approaches
-
-## 🎯 **Refactoring Goals**
-
-### **Simplify Architecture**
-- Remove dynamic loading mechanisms
-- Implement hard-coded T1/T2 fusion model
-- Eliminate complex fusion parameters
-
-### **Fix Data Pipeline**
-- Support both `.npy` and `.nii.gz` inputs
-- Implement preprocessing validation
-- Ensure consistency between formats
-
-### **Improve Validation**
-- Implement proper k-fold cross-validation
-- Align TTA with training augmentations
-- Provide reliable model evaluation
-
-## 📁 **Project Structure**
-
-```
-task3/
-├── IMPLEMENTATION_PLAN.md          # Detailed implementation plan
-├── README.md                       # This file
-├── config/                         # Configuration files
-├── models/                         # Model architecture
-├── data/                          # Data loading and preprocessing
-├── training/                      # Training pipeline
-├── inference/                     # Inference pipeline
-├── utils/                         # Utility functions
-└── scripts/                       # Execution scripts
-```
-
-## 🔧 **Key Changes**
-
-### **Before (Current Implementation)**
+### 1. Run K-Fold Cross-Validation (Recommended)
 ```bash
---fusion_mode fusion \
---fusion_type attention \
---modality_mapping "T1=t1,T2=t2"
+# From the task3 folder
+./run_fomo3_finetune_256_kfold_enhanced.sh
 ```
 
-### **After (Refactored)**
+This will run 5-fold cross-validation with age-stratified splits and generate comprehensive results.
+
+### 2. Run Single Fold Training
+```bash
+# From the project root
+PYTHONPATH=src python task3/scripts/train_task3.py \
+    --data_root /path/to/data \
+    --fold_index 0 \
+    --k_folds 5 \
+    --epochs 100 \
+    --batch_size 2
+```
+
+### 3. Run K-Fold Validation (Alternative)
+```bash
+# From the project root
+PYTHONPATH=src python task3/scripts/run_kfold_validation.py \
+    --data_root /path/to/data \
+    --k_folds 5 \
+    --epochs 100
+```
+
+## Configuration
+
+### Hyperparameters
+All training hyperparameters are defined in `config/hyperparameters.py`:
+- Model architecture (UNet-XL with attention fusion)
+- Training settings (learning rate, batch size, epochs)
+- Data processing (patch size, augmentation)
+- Validation (k-fold, TTA settings)
+- Loss and metrics (MAE, correlation, R²)
+
+### Model Configuration
+Model settings are in `config/task3_config.py`:
+- Pretrained weight loading toggle
+- Checkpoint paths
+- Age normalization settings
+- Hardware configuration
+
+## Data Preparation
+
+### Expected Data Structure
+```
+/path/to/data/
+├── train/
+│   ├── subject_001/
+│   │   ├── t1.nii.gz
+│   │   ├── t2.nii.gz
+│   │   └── age.txt
+│   ├── subject_002/
+│   │   ├── t1.nii.gz
+│   │   ├── t2.nii.gz
+│   │   └── age.txt
+│   └── ...
+└── val/
+    └── ... (same structure)
+```
+
+### Data Format
+- **Images**: T1 and T2 weighted MRI scans (.nii.gz or .npy)
+- **Labels**: Age values in text files (one value per line)
+- **Preprocessing**: Automatic preprocessing with yucca framework
+
+## Output Structure
+
+### Results Location
+```
+runs/task3_kfold/
+├── results/
+│   └── kfold_results_summary.txt  # Aggregated results
+├── logs/                          # Training logs
+└── task3_brain_age_256_kfold_fold0/  # Individual fold results
+    ├── metrics.csv               # Training metrics
+    ├── checkpoints/              # Model checkpoints
+    └── config.yaml               # Training configuration
+```
+
+### Key Metrics
+- **val/corr**: Pearson correlation (higher = better)
+- **val/mae**: Mean absolute error in years (lower = better)
+- **val/r2**: R-squared coefficient (higher = better)
+
+## Customization
+
+### Modify Hyperparameters
+Edit `config/hyperparameters.py` to change:
+- Learning rate, batch size, epochs
+- Model architecture parameters
+- Data augmentation settings
+- Validation configuration
+
+### Enable/Disable Pretrained Weights
+Edit `config/task3_config.py`:
 ```python
-class Task3FusionModel(nn.Module):
-    def __init__(self):
-        # Hard-coded T1/T2 fusion architecture
-        # No dynamic parameters
-        # Direct modality handling
+config = {
+    "use_pretrained_weights": True,  # Set to False to disable
+    "pretrained_ckpt_paths": {
+        "t1": "/path/to/t1.ckpt",
+        "t2": "/path/to/t2.ckpt"
+    }
+}
 ```
 
-## 📊 **Expected Benefits**
-
-1. **Reliability**: Consistent, reproducible results
-2. **Maintainability**: Clear, documented architecture
-3. **Performance**: Proper k-fold validation
-4. **Flexibility**: Support for multiple input formats
-5. **Simplicity**: Eliminated complex configuration
-
-## 🚀 **Getting Started**
-
-### **⚠️ CRITICAL REQUIREMENT: Conda Environment**
-**BEFORE** running any commands or tests, **ALWAYS** activate the conda environment:
-
+### Change Data Paths
+Update the `DATA_DIR` variable in the shell script:
 ```bash
-conda activate fomo
+DATA_DIR="/your/custom/data/path"  # Change this line
 ```
 
-This is **MANDATORY** for all Task 3 development activities.
+## Troubleshooting
 
-### **Development Steps**
-1. **Review the Plan**: Read `IMPLEMENTATION_PLAN.md` for detailed approach
-2. **Understand Current Issues**: Review the identified problems above
-3. **Provide Feedback**: Answer the review questions in the plan
-4. **Approval**: Once approved, implementation will begin
+### Common Issues
 
-## 📈 **Success Metrics**
+1. **CUDA Out of Memory**
+   - Reduce batch size in hyperparameters.py
+   - Decrease patch size
+   - Use fewer GPUs (--num_devices 1)
 
-- [ ] Hard-coded fusion model loads successfully
-- [ ] T1/T2 dual-modality pipeline works end-to-end
-- [ ] Both `.npy` and `.nii.gz` inputs supported
-- [ ] K-fold cross-validation produces correct splits
-- [ ] TTA consistent with training augmentations
-- [ ] No dynamic loading overhead
+2. **Data Loading Errors**
+   - Check data directory structure
+   - Verify T1/T2 file naming
+   - Ensure age.txt files contain valid numbers
 
-## 🤝 **Contributing**
+3. **Pretrained Weight Loading Fails**
+   - Verify checkpoint file paths
+   - Check if checkpoint files exist
+   - Set `use_pretrained_weights: False` to disable
 
-This refactoring follows the project's development guidelines:
-- Incremental progress over big bangs
-- Learning from existing code
-- Pragmatic over dogmatic
-- Clear intent over clever code
+4. **Validation Metrics are NaN**
+   - Check age normalization settings
+   - Verify data preprocessing
+   - Ensure proper data format
 
-## 📞 **Support**
+### Getting Help
 
-For questions or concerns about this refactoring:
-1. Review the implementation plan
-2. Check the current issues documentation
-3. Provide feedback on the proposed approach
+1. **Check Logs**: Look at `runs/task3_kfold/logs/` for detailed error messages
+2. **Run Tests**: Execute `python task3/tests/test_models.py` to verify setup
+3. **Validate Config**: Run `python task3/config/hyperparameters.py` to check hyperparameters
+
+## Advanced Usage
+
+### Custom Training Script
+Create your own training script using the Task 3 components:
+
+```python
+from task3.config import get_task3_config, get_task3_hyperparams
+from task3.models import create_task3_fusion_model
+from task3.data import create_task3_datamodule
+from task3.training import create_task3_trainer
+
+# Load configuration
+config = get_task3_config()
+hyperparams = get_task3_hyperparams()
+
+# Create model and data module
+model = create_task3_fusion_model(config)
+datamodule = create_task3_datamodule(config, hyperparams)
+
+# Create trainer and train
+trainer = create_task3_trainer(hyperparams)
+trainer.fit(model, datamodule)
+```
+
+### Ensemble Prediction
+After training multiple folds, create an ensemble:
+
+```python
+# Load all fold models
+models = []
+for fold in range(5):
+    model = create_task3_fusion_model(use_pretrained=False)
+    checkpoint_path = f"runs/task3_kfold/task3_brain_age_256_kfold_fold{fold}/checkpoints/best.ckpt"
+    model.load_state_dict(torch.load(checkpoint_path)['state_dict'])
+    models.append(model)
+
+# Ensemble prediction
+def ensemble_predict(t1_input, t2_input):
+    predictions = []
+    for model in models:
+        with torch.no_grad():
+            pred = model(t1_input, t2_input)
+            predictions.append(pred)
+    return torch.stack(predictions).mean(dim=0)
+```
+
+## Performance Tips
+
+1. **Multi-GPU Training**: Set `num_devices: 2` in hyperparameters for faster training
+2. **Mixed Precision**: Use `bf16-mixed` precision to save memory and speed up training
+3. **Data Loading**: Increase `num_workers` if you have many CPU cores
+4. **Memory Optimization**: Reduce patch size or batch size if getting OOM errors
+
+## Next Steps
+
+1. **Review Results**: Check the aggregated results in `kfold_results_summary.txt`
+2. **Model Selection**: Choose the best performing fold or create an ensemble
+3. **Inference**: Use the trained model for brain age prediction on new data
+4. **Publication**: Results are formatted for scientific publication
 
 ---
-
-**Status**: Ready for Review  
-**Next Step**: User approval of implementation plan
+**Happy Training!** 🧠✨
