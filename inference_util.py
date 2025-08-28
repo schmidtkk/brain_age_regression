@@ -18,8 +18,8 @@ from dataclasses import dataclass
 import logging
 
 from task3_config import get_task3_config
-from .preprocessing import load_nifti_pair, preprocess_for_inference, discover_subjects
-from .model import create_model_with_pretrained_weights
+from preprocessing import load_nifti_pair, preprocess_for_inference, discover_subjects
+from model import create_model_with_pretrained_weights
 
 # Setup logging
 logging.basicConfig(level=logging.INFO)
@@ -242,7 +242,7 @@ def run_inference_on_subject(
             t2_data = np.load(subject_data["t2_path"])
 
             # Apply consistent preprocessing
-            from .preprocessing import _apply_full_preprocessing
+            from preprocessing import _apply_full_preprocessing
             t1_processed = _apply_full_preprocessing(t1_data, config.target_size)
             t2_processed = _apply_full_preprocessing(t2_data, config.target_size)
 

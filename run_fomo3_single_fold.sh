@@ -22,9 +22,10 @@ SAVE_DIR="${SAVE_DIR:-./runs}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-fomo3_single_fold_$(date +%Y%m%d_%H%M%S)}"
 BATCH_SIZE="${BATCH_SIZE:-2}"
 MAX_EPOCHS="${MAX_EPOCHS:-100}"
-LEARNING_RATE="${LEARNING_RATE:-1e-3}"
+LEARNING_RATE="${LEARNING_RATE:-1e-4}"
 FOLDS="${FOLDS:-1}"
 FOLD_INDEX="${FOLD_INDEX:-0}"
+USE_PRETRAINED="${USE_PRETRAINED:-true}"
 
 # Training hyperparameters
 TRAIN_ARGS="--data_dir ${DATA_DIR} \
@@ -44,6 +45,13 @@ TRAIN_ARGS="--data_dir ${DATA_DIR} \
   --use_tta \
   --tta_views 4"
 
+# Add pretrained weight arguments
+if [ "${USE_PRETRAINED}" = "true" ]; then
+    TRAIN_ARGS="${TRAIN_ARGS} --use_pretrained"
+else
+    TRAIN_ARGS="${TRAIN_ARGS} --no_pretrained"
+fi
+
 echo "📋 Training Configuration:"
 echo "   Data Directory: ${DATA_DIR}"
 echo "   Save Directory: ${SAVE_DIR}"
@@ -55,6 +63,7 @@ echo "   Learning Rate: ${LEARNING_RATE}"
 echo "   Folds: ${FOLDS}, Fold Index: ${FOLD_INDEX}"
 echo "   Age Normalization: μ=61.87, σ=15.09"
 echo "   Test-Time Augmentation: Enabled (4 views)"
+echo "   Pretrained Weights: ${USE_PRETRAINED}"
 echo ""
 
 # Create save directory
@@ -66,7 +75,7 @@ echo "⏰ Started: $(date)"
 START_TIME=$(date +%s)
 
 # Execute training
-if python -m task3.train $TRAIN_ARGS; then
+if python3 train.py $TRAIN_ARGS; then
     END_TIME=$(date +%s)
     DURATION=$((END_TIME - START_TIME))
     HOURS=$((DURATION / 3600))

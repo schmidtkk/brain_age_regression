@@ -18,7 +18,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     "task_type": "regression",
     "task_description": "Brain Age Regression using T1 and T2 MRI modalities",
 
-    # Modality Configuration (Hard-coded T1/T2)
+    # Modality Configuration
     "modalities": ("T1", "T2"),
     "num_modalities": 2,
     "modality_order": ["T1", "T2"],
@@ -26,13 +26,10 @@ TASK3_CONFIG: Dict[str, Any] = {
     # Model Architecture
     "model_architecture": "unet_xl",
     "fusion_type": "attention",
-    "use_multi_encoder": True,
     "encoder_architecture": "unet_xl",
 
-    # Data Processing Configuration
+    # Data Processing
     "crop_to_nonzero": True,
-    "deep_supervision": False,
-    "keep_aspect_ratio": True,
     "norm_op": "volume_wise_znorm",
 
     # Output Configuration
@@ -42,21 +39,35 @@ TASK3_CONFIG: Dict[str, Any] = {
     "labels": {"regression": "Age"},
 
     # Spatial Configuration
-    "target_spacing": [0.5078, 0.7917, 6.0000],  # mm
-    "target_size": [256, 256, 32],
+    "target_spacing": [0.5078, 0.7917, 6.0000],
     "patch_size": [256, 256, 32],
-    "voxel_spacing": [0.5078, 0.7917, 6.0000],
 
     # Training Configuration
     "batch_size": 2,
     "num_workers": 4,
     "epochs": 100,
     "learning_rate": 1e-4,
+    "base_lr": 1e-4,         # Head/other layers LR
+    "encoder_lr": 1e-5,      # Encoder LR
     "weight_decay": 1e-5,
 
-    # Loss and Metrics Configuration
+    # Learning Rate Scheduler
+    "lr_scheduler": "warmup_cosine_linear",
+    "lr_warmup_epochs": 5,
+    "warmup_start_lr": 1e-7,
+    "min_lr": 1e-6,
+    "final_min_lr": 1e-7,
+    "cosine_epochs": 70,
+    "linear_epochs": 25,
+
+    # Epoch-based Training
+    "log_every_n_epochs": 1,  # Log every epoch
+    "val_every_n_epochs": 1,  # Validate every epoch
+    "plot_every_n_epochs": 1,  # Plot every epoch
+    "max_steps": 10000,
+
+    # Loss and Metrics
     "loss_type": "mae",
-    "loss_weights": None,
     "metrics": ["mae", "mse", "correlation", "r2"],
 
     # Age Normalization
@@ -64,7 +75,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     "age_mean": 61.87,
     "age_std": 15.09,
 
-    # Validation Configuration
+    # Validation
     "validation_split": 0.2,
     "k_folds": 5,
     "stratified_splitting": True,
@@ -75,7 +86,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     "tta_offsets": 2,
     "tta_offset_frac": 0.2,
 
-    # Pretrained Weights Configuration
+    # Pretrained Weights
     "use_pretrained_weights": True,
     "pretrained_ckpt_paths": {
         "t1": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt",
@@ -84,22 +95,17 @@ TASK3_CONFIG: Dict[str, Any] = {
     "pretrained_weight_strict": False,
     "pretrained_weight_verbose": True,
 
-    # Early Stopping Configuration
-    "early_stopping": True,
+    # Early Stopping
+    "early_stopping": False,
     "early_stopping_patience": 15,
     "early_stopping_monitor": "val/mae",
     "early_stopping_mode": "min",
 
-    # Hardware Configuration
+    # Hardware
     "precision": "bf16-mixed",
     "num_devices": 2,
     "gradient_clip_val": 1.0,
     "gradient_clip_algo": "norm",
-
-    # Data Paths (Will be overridden by training script)
-    "data_dir": None,
-    "save_dir": None,
-    "pretrained_weights_path": None,
 }
 
 # =============================================================================
@@ -151,37 +157,52 @@ TRAINING_HYPERPARAMS = {
     "persistent_workers": True,
 
     # Learning Rate Schedule
-    "learning_rate": 1e-4,
+    "learning_rate": 1e-4,  # Legacy parameter, kept for backward compatibility
+    "base_lr": 1e-4,        # Learning rate for head and other layers
+    "encoder_lr": 1e-5,     # Learning rate for encoder layers
     "weight_decay": 1e-5,
-    "lr_scheduler": "cosine_annealing",
+    "lr_scheduler": "warmup_cosine_linear",  # Updated default scheduler
     "lr_warmup_epochs": 5,
     "lr_warmup_factor": 0.1,
     "min_lr": 1e-6,
+    "final_min_lr": 1e-7,   # Final learning rate for linear decay phase
+    "cosine_epochs": 70,     # Number of epochs for cosine annealing
+    "linear_epochs": 25,     # Number of epochs for linear decay
 
-    # Phase-based Training
-    "phase1_epochs": 4,
-    "phase1_head_lr": 1e-3,
-    "phase1_encoder_lr": 0.0,
+    # # Phase-based Training
+    # "phase1_epochs": 4,
+    # "phase1_head_lr": 1e-3,
+    # "phase1_encoder_lr": 0.0,
 
-    "phase2_epochs": 96,
-    "phase2_head_lr": 3e-4,
-    "phase2_encoder_lr": 3e-5,
+    # "phase2_epochs": 96,
+    # "phase2_head_lr": 3e-4,
+    # "phase2_encoder_lr": 3e-5,
 
-    # Optimization
+    # Epoch-based Training
+    "log_every_n_epochs": 1,  # Log every epoch
+    "val_every_n_epochs": 1,  # Validate every epoch
+    "plot_every_n_epochs": 1,  # Plot every epoch
+    "max_steps": 10000,
+}
+
+# =============================================================================
+# OPTIMIZATION HYPERPARAMETERS
+# =============================================================================
+
+OPTIMIZATION_HYPERPARAMS = {
     "optimizer": "adamw",
     "adam_beta1": 0.9,
     "adam_beta2": 0.999,
     "adam_epsilon": 1e-8,
-
-    # Gradient Handling
     "gradient_clip_val": 1.0,
     "gradient_clip_algo": "norm",
     "accumulate_grad_batches": 1,
-
-    # Mixed Precision
     "precision": "bf16-mixed",
     "amp_backend": "native",
 }
+
+# Add optimization parameters to TRAINING_HYPERPARAMS
+TRAINING_HYPERPARAMS.update(OPTIMIZATION_HYPERPARAMS)
 
 # =============================================================================
 # DATA PROCESSING HYPERPARAMETERS
@@ -298,6 +319,10 @@ def get_model_hyperparams() -> Dict[str, Any]:
 def get_training_hyperparams() -> Dict[str, Any]:
     """Get training hyperparameters."""
     return TRAINING_HYPERPARAMS
+
+def get_optimization_hyperparams() -> Dict[str, Any]:
+    """Get optimization hyperparameters."""
+    return OPTIMIZATION_HYPERPARAMS
 
 def get_data_processing_hyperparams() -> Dict[str, Any]:
     """Get data processing hyperparameters."""

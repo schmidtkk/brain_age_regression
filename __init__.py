@@ -5,10 +5,11 @@ This module provides a complete, compact implementation of Task 3 (Brain Age Reg
 with T1/T2 dual-modality support, 5-fold cross-validation, and consistent preprocessing.
 """
 
-from task3_config import (
+from .task3_config import (
     get_task3_config,
     get_model_hyperparams,
     get_training_hyperparams,
+    get_optimization_hyperparams,
     get_data_processing_hyperparams,
     print_task3_config_summary
 )
@@ -16,22 +17,20 @@ from task3_config import (
 from .preprocessing import (
     Task3Dataset,
     create_data_loader,
-    load_nifti_pair,
-    preprocess_for_inference,
     discover_subjects
 )
 
 from .model import (
     Task3FusionModel,
     create_task3_fusion_model,
-    create_model_with_pretrained_weights,
-    model_summary
+    create_model_with_pretrained_weights
 )
 
 from .training import (
     Task3LightningModule,
     train_kfold_cv,
-    create_kfold_split
+    create_kfold_split,
+    WarmupCosineLinearScheduler
 )
 
 from .inference_util import (
@@ -39,8 +38,7 @@ from .inference_util import (
     load_trained_model,
     run_inference_batch,
     postprocess_predictions,
-    save_results,
-    run_inference_on_directory
+    save_results
 )
 
 __all__ = [
@@ -48,26 +46,25 @@ __all__ = [
     "get_task3_config",
     "get_model_hyperparams",
     "get_training_hyperparams",
+    "get_optimization_hyperparams",
     "get_data_processing_hyperparams",
     "print_task3_config_summary",
 
     # Data processing
     "Task3Dataset",
     "create_data_loader",
-    "load_nifti_pair",
-    "preprocess_for_inference",
     "discover_subjects",
 
     # Model
     "Task3FusionModel",
     "create_task3_fusion_model",
     "create_model_with_pretrained_weights",
-    "model_summary",
 
     # Training
     "Task3LightningModule",
     "train_kfold_cv",
     "create_kfold_split",
+    "WarmupCosineLinearScheduler",
 
     # Inference
     "InferenceConfig",
@@ -75,7 +72,6 @@ __all__ = [
     "run_inference_batch",
     "postprocess_predictions",
     "save_results",
-    "run_inference_on_directory",
 ]
 
 __version__ = "1.0.0"

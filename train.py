@@ -16,8 +16,8 @@ import logging
 current_dir = Path(__file__).parent
 sys.path.insert(0, str(current_dir))
 
-from task3.training import train_kfold_cv, create_kfold_split, train_single_fold
-from task3.task3_config import get_task3_config
+from training import train_kfold_cv, create_kfold_split, train_single_fold
+from task3_config import get_task3_config
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -112,6 +112,19 @@ def parse_arguments():
     )
 
     parser.add_argument(
+        "--use_pretrained",
+        action="store_true",
+        default=True,
+        help="Use pretrained T1/T2 weights"
+    )
+
+    parser.add_argument(
+        "--no_pretrained",
+        action="store_true",
+        help="Disable pretrained weights (overrides --use_pretrained)"
+    )
+
+    parser.add_argument(
         "--age_normalization",
         action="store_true",
         help="Enable age normalization"
@@ -198,6 +211,10 @@ def main():
         logger.info(f"   Max epochs: {getattr(args, 'max_epochs', 'default')}")
         logger.info(f"   Learning rate: {getattr(args, 'learning_rate', 'default')}")
 
+        # Determine whether to use pretrained weights
+        use_pretrained = args.use_pretrained and not args.no_pretrained
+        logger.info(f"   Use pretrained weights: {use_pretrained}")
+
         # Create custom configuration based on arguments
         base_config = get_task3_config()
         custom_config = base_config.copy()
@@ -237,7 +254,8 @@ def main():
                 fold_idx=args.fold_index,
                 fold_split=fold_splits[args.fold_index],
                 output_dir=str(output_dir),
-                config=custom_config
+                config=custom_config,
+                use_pretrained=use_pretrained
             )
             logger.info(f"📊 Fold result: {fold_result}")
         else:
@@ -247,7 +265,8 @@ def main():
                 data_root=str(data_dir),
                 output_dir=str(output_dir.parent),
                 k_folds=args.k_folds,
-                config=custom_config
+                config=custom_config,
+                use_pretrained=use_pretrained
             )
             logger.info(f"📊 CV results: {cv_results}")
 

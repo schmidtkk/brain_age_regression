@@ -15,6 +15,10 @@ from typing import Dict, List, Tuple, Optional, Union, Any
 from pathlib import Path
 import scipy.ndimage
 import logging
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
 from task3_config import get_task3_config, get_data_processing_hyperparams
 
 # Import Yucca preprocessing and augmentation - REQUIRED for Task 3 pipeline
@@ -319,10 +323,15 @@ class Task3Dataset(Dataset):
             raise ValueError(f"Unsupported format: {format_type}")
 
     def _load_label(self, label_path: str) -> float:
-        """Load age label from file."""
+        """Load age label from file and normalize it."""
         with open(label_path, 'r') as f:
             label_text = f.read().strip()
-            return float(label_text)
+            raw_age = float(label_text)
+
+        # Normalize age using the same parameters as training
+        from task3_config import normalize_age
+        normalized_age = normalize_age(raw_age)
+        return normalized_age
 
     def _preprocess_volume_yucca_only(self, volume, format_type: str) -> np.ndarray:
         """Apply Yucca preprocessing for crop+normalization ONLY (no resize)."""

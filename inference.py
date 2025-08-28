@@ -14,14 +14,14 @@ from pathlib import Path
 from typing import Optional
 import logging
 
-from task3.inference_util import (
+from inference_util import (
     InferenceConfig,
     run_inference_on_directory,
     create_inference_report,
     setup_inference_device,
     validate_model_predictions
 )
-from task3.preprocessing import discover_subjects
+from preprocessing import discover_subjects
 
 # Setup logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -150,7 +150,7 @@ def load_validation_labels(validation_path: str, subjects: list) -> Optional[dic
             df = pd.DataFrame(data)
         else:
             # Assume text file with subject_id,age pairs
-            df = pd.read_csv(validation_path, sep='\s+', header=None, names=['subject_id', 'age'])
+            df = pd.read_csv(validation_path, sep=r'\s+', header=None, names=['subject_id', 'age'])
 
         # Create lookup dictionary
         validation_labels = {}

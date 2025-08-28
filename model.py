@@ -12,6 +12,10 @@ import torch.nn.functional as F
 from typing import Dict, Any, List, Optional, Tuple
 import logging
 
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
 from task3_config import get_task3_config, get_model_hyperparams
 
 # Setup logging
