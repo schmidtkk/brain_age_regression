@@ -293,23 +293,51 @@ class Task3Dataset(Dataset):
         data_dict["image"] = torch.from_numpy(data_dict["image"]).float()
         data_dict["label"] = torch.tensor(data_dict["label"], dtype=torch.float32)
 
-        # Extract modalities from stacked image (Yucca format)
-        # data_dict["image"] should be [2, D, H, W] for stacked modalities
-        if data_dict["image"].ndim == 4 and data_dict["image"].shape[0] >= 2:
-            t1_tensor = data_dict["image"][0:1]  # [1, D, H, W]
-            t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
+        # Check if single modality mode
+        from task3_config import get_task3_config
+        config = get_task3_config()
+        use_single_modality = config.get("use_single_modality", False)
+        single_modality = config.get("single_modality", "T2")
+
+        if use_single_modality:
+            # Single modality mode - return only the specified modality
+            if single_modality == "T2" and data_dict["image"].shape[0] >= 2:
+                t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
+                dummy_tensor = torch.zeros_like(t2_tensor)
+                t1_tensor = dummy_tensor
+            elif single_modality == "T1" and data_dict["image"].shape[0] >= 1:
+                t1_tensor = data_dict["image"][0:1]  # [1, D, H, W]
+                dummy_tensor = torch.zeros_like(t1_tensor)
+                t2_tensor = dummy_tensor
+            else:
+                raise ValueError(f"Unsupported single modality: {single_modality} or insufficient modalities in data")
+
+            label_tensor = data_dict["label"]
+
+            return {
+                "t1": t1_tensor,
+                "t2": t2_tensor,
+                "label": label_tensor,
+                "subject_id": sample["subject_id"],
+                "format": sample["format"]
+            }
         else:
-            raise ValueError(f"Unexpected image shape: {data_dict['image'].shape}. Expected 4D tensor with at least 2 modalities.")
+            # Dual modality mode - extract both modalities
+            if data_dict["image"].ndim == 4 and data_dict["image"].shape[0] >= 2:
+                t1_tensor = data_dict["image"][0:1]  # [1, D, H, W]
+                t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
+            else:
+                raise ValueError(f"Unexpected image shape: {data_dict['image'].shape}. Expected 4D tensor with at least 2 modalities.")
 
-        label_tensor = data_dict["label"]
+            label_tensor = data_dict["label"]
 
-        return {
-            "t1": t1_tensor,
-            "t2": t2_tensor,
-            "label": label_tensor,
-            "subject_id": sample["subject_id"],
-            "format": sample["format"]
-        }
+            return {
+                "t1": t1_tensor,
+                "t2": t2_tensor,
+                "label": label_tensor,
+                "subject_id": sample["subject_id"],
+                "format": sample["format"]
+            }
 
     def _load_modality(self, file_path: str, format_type: str) -> np.ndarray:
         """Load modality data from file."""

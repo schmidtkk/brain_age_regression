@@ -319,31 +319,58 @@ class Task3FusionModel(nn.Module):
         # ENCODER ARCHITECTURE
         # ========================================================================
 
-        # T1 Encoder
-        self.t1_encoder = UNetXLEncoder(
-            in_channels=1,
-            starting_filters=unet_params["starting_filters"],
-            max_filters=unet_params["max_filters"],
-            depth=unet_params["depth"]
-        )
+        # Check if single modality mode
+        self.use_single_modality = config.get("use_single_modality", False)
+        self.single_modality = config.get("single_modality", "T2")
 
-        # T2 Encoder
-        self.t2_encoder = UNetXLEncoder(
-            in_channels=1,
-            starting_filters=unet_params["starting_filters"],
-            max_filters=unet_params["max_filters"],
-            depth=unet_params["depth"]
-        )
+        if self.use_single_modality:
+            # Single modality mode - only use specified modality
+            if self.single_modality == "T2":
+                self.t2_encoder = UNetXLEncoder(
+                    in_channels=1,
+                    starting_filters=unet_params["starting_filters"],
+                    max_filters=unet_params["max_filters"],
+                    depth=unet_params["depth"]
+                )
+                self.t1_encoder = None
+            elif self.single_modality == "T1":
+                self.t1_encoder = UNetXLEncoder(
+                    in_channels=1,
+                    starting_filters=unet_params["starting_filters"],
+                    max_filters=unet_params["max_filters"],
+                    depth=unet_params["depth"]
+                )
+                self.t2_encoder = None
+        else:
+            # Dual modality mode - use both encoders
+            self.t1_encoder = UNetXLEncoder(
+                in_channels=1,
+                starting_filters=unet_params["starting_filters"],
+                max_filters=unet_params["max_filters"],
+                depth=unet_params["depth"]
+            )
+
+            self.t2_encoder = UNetXLEncoder(
+                in_channels=1,
+                starting_filters=unet_params["starting_filters"],
+                max_filters=unet_params["max_filters"],
+                depth=unet_params["depth"]
+            )
 
         # ========================================================================
         # ATTENTION FUSION
         # ========================================================================
 
-        self.fusion = Task3AttentionFusion3D(
-            channels=unet_params["max_filters"],
-            use_gamma=fusion_params["use_gamma"],
-            attention_type=fusion_params["attention_type"]
-        )
+        if not self.use_single_modality:
+            # Only use fusion for dual modality
+            self.fusion = Task3AttentionFusion3D(
+                channels=unet_params["max_filters"],
+                use_gamma=fusion_params["use_gamma"],
+                attention_type=fusion_params["attention_type"]
+            )
+        else:
+            # Single modality - no fusion needed
+            self.fusion = None
 
         # ========================================================================
         # REGRESSION HEAD
@@ -363,29 +390,42 @@ class Task3FusionModel(nn.Module):
         logger.info(f"   Patch size: {self.patch_size}")
         logger.info(f"   Target spacing: {self.target_spacing}")
 
-    def forward(self, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
+    def forward(self, t1: torch.Tensor = None, t2: torch.Tensor = None) -> torch.Tensor:
         """
         Forward pass through the model.
 
         Args:
-            t1: T1 modality tensor [B, 1, D, H, W]
-            t2: T2 modality tensor [B, 1, D, H, W]
+            t1: T1 modality tensor [B, 1, D, H, W] (optional in single modality mode)
+            t2: T2 modality tensor [B, 1, D, H, W] (optional in single modality mode)
 
         Returns:
             Predicted age (normalized) [B, 1]
         """
-        # Encode T1 and T2
-        t1_features, _ = self.t1_encoder(t1)  # (B, C, D', H', W')
-        t2_features, _ = self.t2_encoder(t2)  # (B, C, D', H', W')
+        if self.use_single_modality:
+            # Single modality mode
+            if self.single_modality == "T2" and t2 is not None:
+                features, _ = self.t2_encoder(t2)  # (B, C, D', H', W')
+            elif self.single_modality == "T1" and t1 is not None:
+                features, _ = self.t1_encoder(t1)  # (B, C, D', H', W')
+            else:
+                raise ValueError(f"Single modality mode {self.single_modality} but required tensor is None")
+        else:
+            # Dual modality mode
+            if t1 is None or t2 is None:
+                raise ValueError("Dual modality mode requires both T1 and T2 tensors")
 
-        # Concatenate modalities
-        combined_features = torch.cat([t1_features, t2_features], dim=1)  # (B, 2*C, D', H', W')
+            # Encode T1 and T2
+            t1_features, _ = self.t1_encoder(t1)  # (B, C, D', H', W')
+            t2_features, _ = self.t2_encoder(t2)  # (B, C, D', H', W')
 
-        # Apply attention fusion
-        fused_features = self.fusion(combined_features)  # (B, C, D', H', W')
+            # Concatenate modalities
+            combined_features = torch.cat([t1_features, t2_features], dim=1)  # (B, 2*C, D', H', W')
+
+            # Apply attention fusion
+            features = self.fusion(combined_features)  # (B, C, D', H', W')
 
         # Regression prediction
-        age_pred = self.regression_head(fused_features)  # (B, 1)
+        age_pred = self.regression_head(features)  # (B, 1)
 
         return age_pred
 
@@ -399,10 +439,14 @@ class Task3FusionModel(nn.Module):
 
     def get_model_info(self) -> Dict[str, Any]:
         """Get model information."""
+        modalities = [self.single_modality] if self.use_single_modality else ["T1", "T2"]
+        fusion_type = "none" if self.use_single_modality else "attention"
+
         return {
             "model_type": "Task3FusionModel",
-            "modalities": ["T1", "T2"],
-            "fusion_type": "attention",
+            "modalities": modalities,
+            "single_modality_mode": self.use_single_modality,
+            "fusion_type": fusion_type,
             "patch_size": self.patch_size,
             "age_normalization": {
                 "mean": self.age_mean,

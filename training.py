@@ -756,18 +756,26 @@ class Task3LightningModule(L.LightningModule):
         logger.info("✅ Task3LightningModule initialized")
         logger.info(f"   Model parameters: {sum(p.numel() for p in self.model.parameters()):,}")
 
-    def forward(self, t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
+    def forward(self, t1: torch.Tensor = None, t2: torch.Tensor = None) -> torch.Tensor:
         """Forward pass through the model."""
         return self.model(t1, t2)
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
         """Training step."""
-        t1_input = batch["t1"]
-        t2_input = batch["t2"]
-        targets = batch["label"].squeeze()
+        # Handle single vs dual modality
+        if self.model.use_single_modality:
+            if self.model.single_modality == "T2":
+                modality_input = batch["t2"]
+                predictions = self.forward(t2=modality_input).squeeze()
+            elif self.model.single_modality == "T1":
+                modality_input = batch["t1"]
+                predictions = self.forward(t1=modality_input).squeeze()
+        else:
+            t1_input = batch["t1"]
+            t2_input = batch["t2"]
+            predictions = self.forward(t1_input, t2_input).squeeze()
 
-        # Forward pass
-        predictions = self.forward(t1_input, t2_input).squeeze()
+        targets = batch["label"].squeeze()
 
         # Compute loss on normalized values (no denormalization for loss)
         loss = self.mae_loss(predictions, targets)
@@ -786,12 +794,20 @@ class Task3LightningModule(L.LightningModule):
 
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> Dict[str, float]:
         """Validation step."""
-        t1_input = batch["t1"]
-        t2_input = batch["t2"]
-        targets = batch["label"].squeeze()
+        # Handle single vs dual modality
+        if self.model.use_single_modality:
+            if self.model.single_modality == "T2":
+                modality_input = batch["t2"]
+                predictions = self.forward(t2=modality_input).squeeze()
+            elif self.model.single_modality == "T1":
+                modality_input = batch["t1"]
+                predictions = self.forward(t1=modality_input).squeeze()
+        else:
+            t1_input = batch["t1"]
+            t2_input = batch["t2"]
+            predictions = self.forward(t1_input, t2_input).squeeze()
 
-        # Forward pass
-        predictions = self.forward(t1_input, t2_input).squeeze()
+        targets = batch["label"].squeeze()
 
         # Denormalize predictions and targets
         predictions_denorm = predictions * self.age_std + self.age_mean

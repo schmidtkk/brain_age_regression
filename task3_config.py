@@ -22,6 +22,8 @@ TASK3_CONFIG: Dict[str, Any] = {
     "modalities": ("T1", "T2"),
     "num_modalities": 2,
     "modality_order": ["T1", "T2"],
+    "use_single_modality": True,  # Set to True to use T2 only
+    "single_modality": "T2",       # Which modality to use when single_modality is True
 
     # Model Architecture
     "model_architecture": "unet_xl",
