@@ -1,85 +1,76 @@
 #!/bin/bash
-# Task 3 - K-Fold Cross-Validation Training Script
-# Located in task3 folder for easy access and organization
+# FOMO Task 3 - 5-Fold Cross-Validation Brain Age Regression
+# Enhanced script with age-stratified splits and comprehensive evaluation
 
 set -e
-export CUDA_VISIBLE_DEVICES=0
+export CUDA_VISIBLE_DEVICES=0,1
 
-echo "🧠 Task 3 - K-Fold Cross-Validation Brain Age Regression"
-echo "======================================================="
+echo "🧠 FOMO Task 3 - 5-Fold Cross-Validation Brain Age Regression"
+echo "=============================================================="
 echo "🎯 Task: Systematic 5-fold evaluation of brain age prediction"
 echo "📊 Modalities: T1w + T2w with attention fusion"
 echo "📈 Metrics: Pearson Correlation, MAE (years), R²"
 echo "🔬 Strategy: Age-stratified splits for balanced evaluation"
 echo ""
 
-# Get script directory and project root
-SCRIPT_DIR="$(cd "$(dirname "$0")" > /dev/null 2>&1 && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." > /dev/null 2>&1 && pwd)"
-TASK3_DIR="${SCRIPT_DIR}"
-
 # Configuration
-EXPERIMENT_BASE="task3_brain_age_256_kfold"
-DATA_DIR="/data/weidong/fomo-finetune/Task003_FOMO3_fusion"  # Update this path as needed
-OUTPUT_DIR="${PROJECT_ROOT}/runs/task3_kfold"
-RESULTS_DIR="${OUTPUT_DIR}/results"
-LOG_DIR="${OUTPUT_DIR}/logs"
+SCRIPT_DIR="$(cd "$(dirname "$0")" > /dev/null 2>&1 && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." > /dev/null 2>&1 && pwd)"
+export PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}:${SCRIPT_DIR}"
 
-# Create output directories
-mkdir -p "${OUTPUT_DIR}"
-mkdir -p "${RESULTS_DIR}"
-mkdir -p "${LOG_DIR}"
+# Experiment parameters
+EXPERIMENT_BASE="fomo3_brain_age_256_kfold"
+DATA_DIR="/data/weidong/fomo-finetune/Task003_FOMO3_fusion"
+SAVE_DIR="./runs"
+RESULTS_DIR="${SAVE_DIR}/Task003_FOMO3"
+RESULTS_FILE="${RESULTS_DIR}/kfold_results_summary.txt"
 
-# Training hyperparameters (from task3/config/hyperparameters.py)
-COMMON_ARGS="--data_root ${DATA_DIR} \
-  --k_folds 5 \
-  --epochs 100 \
-  --batch_size 1 \
+# Training hyperparameters (optimized for brain age regression)
+COMMON_ARGS="--data_dir ${DATA_DIR} \
+  --save_dir ${SAVE_DIR} \
+  --experiment_base ${EXPERIMENT_BASE} \
+  --model_config task3_config \
+  --batch_size 2 \
   --num_workers 4 \
-  --patch_size 256,256,32 \
-  --learning_rate 0.0001 \
-  --num_devices 1 \
-  --precision bf16-mixed"
-
-# Validation settings for robust evaluation
-VALIDATION_ARGS="--tta_enabled \
-  --tta_views 4 \
-  --tta_offsets 2"
+  --max_epochs 100 \
+  --learning_rate 1e-3 \
+  --weight_decay 1e-4 \
+  --patience 20 \
+  --k_folds 5 \
+  --age_normalization \
+  --age_mean 61.87 \
+  --age_std 15.09 \
+  --use_tta \
+  --tta_views 4"
 
 echo "📋 Training Configuration:"
 echo "   Experiment: ${EXPERIMENT_BASE}"
 echo "   Data Directory: ${DATA_DIR}"
-echo "   Task3 Directory: ${TASK3_DIR}"
-echo "   Output Directory: ${OUTPUT_DIR}"
-echo "   Patch Size: 256×256×32"
+echo "   Results Directory: ${RESULTS_DIR}"
+echo "   Model: Task3FusionModel (UNet-XL + Attention Fusion)"
 echo "   Loss Function: MAE (Mean Absolute Error)"
-echo "   Age Normalization: Enabled"
-echo "   Test-Time Augmentation: Enabled"
+echo "   Age Normalization: μ=61.87, σ=15.09"
+echo "   Test-Time Augmentation: Enabled (4 views)"
+echo "   Cross-Validation: 5-fold"
 echo ""
 
+# Create results directory
+mkdir -p "${RESULTS_DIR}"
+
 # Initialize results file
-RESULTS_FILE="${RESULTS_DIR}/kfold_results_summary.txt"
 cat > "${RESULTS_FILE}" << EOF
-Task 3 - K-Fold Cross-Validation Results
+FOMO Task 3 - 5-Fold Cross-Validation Results
 Generated: $(date)
-=======================================
+=============================================
 
 Experimental Setup:
-- Task: Brain Age Regression (Task 3)
+- Task: Brain Age Regression (Task003_FOMO3)
 - Modalities: T1-weighted + T2-weighted MRI
 - Architecture: UNet-XL with Multi-Modal Attention Fusion
 - Cross-Validation: Age-Stratified 5-Fold
 - Loss Function: Mean Absolute Error (MAE)
-- Normalization: Z-score age normalization
-- Test-Time Augmentation: 4 views, 2 offsets
-
-Training Configuration:
-- Patch Size: 256×256×32
-- Batch Size: 1
-- Learning Rate: 0.0001
-- Epochs: 100
-- Precision: bf16-mixed
-- Devices: 1 GPU
+- Normalization: Z-score (age_mean=61.87, age_std=15.09)
+- Test-Time Augmentation: 4 views
 
 Individual Fold Results:
 ========================
@@ -108,13 +99,11 @@ for fold in 0 1 2 3 4; do
     # Run training for this fold
     echo "📚 Training with fold ${fold} as validation set..."
 
-    # Execute training using task3 training script
-    if cd "${PROJECT_ROOT}" && PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}:${TASK3_DIR}" python "${TASK3_DIR}/scripts/train_task3.py" \
+    # Execute training using our Python training script
+    if python train.py \
         $COMMON_ARGS \
-        $VALIDATION_ARGS \
         --fold_index ${fold} \
-        --experiment_name "${EXPERIMENT_NAME}" \
-        --output_dir "${OUTPUT_DIR}"; then
+        --experiment_name "${EXPERIMENT_NAME}"; then
 
         FOLD_END_TIME=$(date +%s)
         FOLD_DURATION=$((FOLD_END_TIME - FOLD_START_TIME))
@@ -125,15 +114,15 @@ for fold in 0 1 2 3 4; do
         echo "⏱️  Duration: ${FOLD_HOURS}h ${FOLD_MINUTES}m"
 
         # Extract and log fold results immediately
-        FOLD_RESULT_DIR="${OUTPUT_DIR}/${EXPERIMENT_NAME}"
+        FOLD_RESULT_DIR="${SAVE_DIR}/${EXPERIMENT_NAME}"
         if [[ -d "${FOLD_RESULT_DIR}" ]]; then
             echo "📊 Extracting fold results..."
 
-            # Try to extract key metrics from metrics.csv if available
+            # Try to extract key metrics from training logs or metrics files
             METRICS_FILE="${FOLD_RESULT_DIR}/metrics.csv"
             if [[ -f "${METRICS_FILE}" ]]; then
                 # Extract best validation metrics using Python
-                BEST_METRICS=$(cd "${PROJECT_ROOT}" && PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}:${TASK3_DIR}" python -c "
+                BEST_METRICS=$(python3 -c "
 import pandas as pd
 import numpy as np
 
@@ -173,6 +162,15 @@ $(echo "${BEST_METRICS}" | sed 's/^/  /')
 
 EOF
                 fi
+            else
+                echo "   No metrics file found - logging completion only"
+                cat >> "${RESULTS_FILE}" << EOF
+Fold ${fold} Results:
+  STATUS: COMPLETED (no metrics extracted)
+  Duration: ${FOLD_HOURS}h ${FOLD_MINUTES}m
+  Completed: $(date)
+
+EOF
             fi
         fi
 
@@ -201,19 +199,65 @@ TOTAL_MINUTES=$(((TOTAL_DURATION % 3600) / 60))
 echo "📊 All folds completed! Computing aggregated metrics..."
 echo "⏱️  Total Runtime: ${TOTAL_HOURS}h ${TOTAL_MINUTES}m"
 
-# Aggregate results using our utility script
+# Aggregate results using Python
 echo "🔍 Aggregating cross-validation results..."
-if cd "${PROJECT_ROOT}" && PYTHONPATH="${PROJECT_ROOT}/src:${PROJECT_ROOT}:${TASK3_DIR}" python "${TASK3_DIR}/utils/aggregate_kfold_results.py" \
-    --results_dir "${OUTPUT_DIR}" \
-    --experiment_pattern "${EXPERIMENT_BASE}_fold*" \
-    --output_file "${RESULTS_FILE}" \
-    --metrics "val/corr,val/mae" \
-    --verbose; then
+python3 -c "
+import os
+import glob
+import pandas as pd
+from pathlib import Path
 
-    echo "✅ Results aggregation completed!"
-else
-    echo "⚠️  Results aggregation failed - manual review needed"
-fi
+results_dir = Path('${SAVE_DIR}')
+experiment_pattern = '${EXPERIMENT_BASE}_fold*'
+output_file = '${RESULTS_FILE}'
+
+print('Aggregating results from:', results_dir)
+print('Pattern:', experiment_pattern)
+
+# Find all fold directories
+fold_dirs = list(results_dir.glob(experiment_pattern))
+print(f'Found {len(fold_dirs)} fold directories')
+
+if fold_dirs:
+    all_metrics = []
+    for fold_dir in fold_dirs:
+        metrics_file = fold_dir / 'metrics.csv'
+        if metrics_file.exists():
+            try:
+                df = pd.read_csv(metrics_file)
+                df['fold'] = fold_dir.name
+                all_metrics.append(df)
+                print(f'Loaded metrics from {fold_dir.name}')
+            except Exception as e:
+                print(f'Error loading {metrics_file}: {e}')
+
+    if all_metrics:
+        combined_df = pd.concat(all_metrics, ignore_index=True)
+
+        # Calculate summary statistics
+        summary = []
+        if 'val/corr' in combined_df.columns:
+            corr_max = combined_df.groupby('fold')['val/corr'].max()
+            summary.append(f'Val Correlation - Mean: {corr_max.mean():.4f}, Std: {corr_max.std():.4f}')
+
+        if 'val/mae' in combined_df.columns:
+            mae_min = combined_df.groupby('fold')['val/mae'].min()
+            summary.append(f'Val MAE - Mean: {mae_min.mean():.4f}, Std: {mae_min.std():.4f}')
+
+        # Write summary to file
+        with open(output_file, 'a') as f:
+            f.write('\\nAggregated Results:\\n')
+            f.write('===================\\n')
+            for line in summary:
+                f.write(line + '\\n')
+                print(line)
+
+        print('✅ Results aggregation completed!')
+    else:
+        print('⚠️  No metrics files found to aggregate')
+else:
+    print('⚠️  No fold directories found')
+"
 
 # Final summary
 cat >> "${RESULTS_FILE}" << EOF
@@ -235,7 +279,7 @@ echo ""
 echo "🎉 5-Fold Cross-Validation Complete!"
 echo "====================================="
 echo "📈 Results summary: ${RESULTS_FILE}"
-echo "📁 Individual fold checkpoints: ${OUTPUT_DIR}/"
+echo "📁 Individual fold checkpoints: ${SAVE_DIR}/"
 echo "⏱️  Total time: ${TOTAL_HOURS}h ${TOTAL_MINUTES}m"
 echo ""
 echo "🧠 Key Metrics to Review:"

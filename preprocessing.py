@@ -1,0 +1,878 @@
+"""
+Task 3 Preprocessing - Compact Data Loading and Processing
+
+Consolidated module for Task 3 data loading, preprocessing, and dataset management.
+Supports both training (.npy) and inference (.nii.gz) formats with consistent processing.
+"""
+
+import os
+import json
+import numpy as np
+import nibabel as nib
+import torch
+from torch.utils.data import Dataset, DataLoader
+from typing import Dict, List, Tuple, Optional, Union, Any
+from pathlib import Path
+import scipy.ndimage
+import logging
+from task3_config import get_task3_config, get_data_processing_hyperparams
+
+# Import Yucca preprocessing and augmentation - REQUIRED for Task 3 pipeline
+from yucca.functional.preprocessing import preprocess_case_for_training_without_label
+from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+from yucca.modules.data.augmentation.transforms.formatting import NumpyToTorch
+
+# Exact configuration from old pipeline
+OLD_TASK3_CONFIG = {
+    "task_name": "Task003_FOMO3",
+    "crop_to_nonzero": True,
+    "deep_supervision": False,
+    "modalities": ("T1", "T2"),
+    "norm_op": "volume_wise_znorm",
+    "num_classes": 1,
+    "keep_aspect_ratio": True,
+    "task_type": "regression",
+    "label_extension": ".txt",
+    "labels": {"regression": "Age"},
+    "target_spacing": [0.5078, 0.7917, 6.0000],
+    "target_size": [256, 256, 32],
+    "patch_size": [256, 256, 32],
+}
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+class Task3Dataset(Dataset):
+    """
+    Task 3 Dataset for dual-modality T1/T2 brain age regression.
+
+    Supports both .npy (training) and .nii.gz (inference) input formats
+    with automatic detection and consistent preprocessing.
+    """
+
+    def __init__(
+        self,
+        data_root: str,
+        split: str = "train",
+        input_format: Optional[str] = None,  # "auto", "npy", "nii.gz"
+        transform: Optional[callable] = None,
+    ):
+        """
+        Initialize Task 3 dataset.
+
+        Args:
+            data_root: Root directory containing data
+            split: Data split ("train", "val", "test")
+            input_format: Force specific input format ("auto" for detection)
+            transform: Optional data augmentation transforms
+        """
+        super().__init__()
+
+        # Use EXACT configuration from old fomo3_fusion.py pipeline
+        self.config = OLD_TASK3_CONFIG
+        self.processing_config = get_data_processing_hyperparams()
+
+        # Store parameters
+        self.data_root = Path(data_root)
+        self.split = split
+        self.transform = transform
+        self.input_format = input_format or "auto"
+
+        # Extract key parameters - use EXACT values from old pipeline
+        self.patch_size = tuple(self.config["patch_size"])
+        self.target_spacing = tuple(self.config["target_spacing"])
+
+        # Initialize Yucca augmentation transforms (EXACT same as dataset_fusion.py)
+        self.croppad = CropPad(patch_size=self.patch_size)
+        self.to_torch = NumpyToTorch()
+
+        # Initialize data
+        self.samples = []
+        self._load_data()
+
+        print(f"✅ Task3Dataset initialized: {len(self.samples)} samples, split: {split}")
+
+    def _load_data(self):
+        """Load and validate data samples."""
+        if not self.data_root.exists():
+            raise FileNotFoundError(f"Data root directory not found: {self.data_root}")
+
+        # Detect input format if auto
+        if self.input_format == "auto":
+            self.input_format = self._detect_input_format()
+            if self.input_format != "auto":  # Only print if we actually detected something
+                print(f"🔍 Auto-detected input format: {self.input_format}")
+            else:
+                print(f"🔍 Auto-detected input format: no files found (empty directory)")
+
+        # Load samples based on detected format
+        if self.input_format == "npy":
+            self._load_npy_samples()
+        elif self.input_format == "nii.gz":
+            self._load_nii_samples()
+        elif self.input_format == "auto":
+            # Empty directory case - no samples to load
+            pass
+        else:
+            raise ValueError(f"Unsupported input format: {self.input_format}")
+
+    def _detect_input_format(self) -> str:
+        """Automatically detect the input format."""
+        # Check for .npy files first (training format)
+        npy_files = list(self.data_root.rglob("*.npy"))
+        if npy_files:
+            return "npy"
+
+        # Check for .nii.gz files (inference format)
+        nii_files = list(self.data_root.rglob("*.nii.gz"))
+        if nii_files:
+            return "nii.gz"
+
+        # For empty directories, return "auto" to indicate no files found
+        # The calling code should handle this gracefully
+        return "auto"
+
+    def _load_npy_samples(self):
+        """Load samples from .npy format (training data)."""
+        subject_dirs = []
+
+        for item in self.data_root.iterdir():
+            if item.is_dir():
+                t1_file = item / "T1.npy"
+                t2_file = item / "T2.npy"
+                label_file = item / "label.txt"
+
+                if t1_file.exists() and t2_file.exists() and label_file.exists():
+                    subject_dirs.append(item)
+
+        if not subject_dirs:
+            raise FileNotFoundError(f"No valid subject directories found in {self.data_root}")
+
+        # Create samples
+        for subject_dir in subject_dirs:
+            sample = {
+                "subject_id": subject_dir.name,
+                "t1_path": str(subject_dir / "T1.npy"),
+                "t2_path": str(subject_dir / "T2.npy"),
+                "label_path": str(subject_dir / "label.txt"),
+                "format": "npy"
+            }
+            self.samples.append(sample)
+
+        print(f"📁 Loaded {len(self.samples)} .npy samples")
+
+    def _load_nii_samples(self):
+        """Load samples from .nii.gz format (inference data)."""
+        subject_dirs = []
+
+        for item in self.data_root.iterdir():
+            if item.is_dir():
+                # Look for session subdirectories
+                session_dirs = [d for d in item.iterdir() if d.is_dir() and d.name.startswith("ses_")]
+
+                for session_dir in session_dirs:
+                    t1_file = None
+                    t2_file = None
+
+                    # Look for T1 and T2 files
+                    for file in session_dir.iterdir():
+                        if file.is_file() and file.suffixes == ['.nii', '.gz']:
+                            filename = file.name.lower()
+                            if "t1" in filename and "t2" not in filename:
+                                t1_file = file
+                            elif "t2" in filename and "t1" not in filename:
+                                t2_file = file
+
+                    # Check if we have both modalities
+                    if t1_file and t2_file:
+                        # Look for label file
+                        label_file = item / "label.txt"
+                        if not label_file.exists():
+                            label_file = session_dir / "label.txt"
+
+                        if label_file.exists():
+                            sample = {
+                                "subject_id": item.name,
+                                "session_id": session_dir.name,
+                                "t1_path": str(t1_file),
+                                "t2_path": str(t2_file),
+                                "label_path": str(label_file),
+                                "format": "nii.gz"
+                            }
+                            subject_dirs.append(sample)
+
+        if not subject_dirs:
+            raise FileNotFoundError(f"No valid subject directories found in {self.data_root}")
+
+        self.samples = subject_dirs
+        print(f"📁 Loaded {len(self.samples)} .nii.gz samples")
+
+    def __len__(self) -> int:
+        """Return the number of samples."""
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        """Get a sample using Yucca augmentation pipeline (EXACT same as dataset_fusion.py)."""
+        sample = self.samples[idx]
+
+        # For NIfTI files, use the same approach as original fomo3_fusion.py
+        if sample["format"] == "nii.gz":
+            # Load nibabel images directly
+            t1_img = nib.load(sample["t1_path"])
+            t2_img = nib.load(sample["t2_path"])
+
+            # Process BOTH modalities together (same as original pipeline)
+            from yucca.functional.preprocessing import preprocess_case_for_training_without_label
+
+            preprocessed_images, _ = preprocess_case_for_training_without_label(
+                images=[t1_img, t2_img],  # Process both together
+                normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
+                allow_missing_modalities=False,
+                crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
+                target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
+                target_size=None,  # Natural shapes
+                keep_aspect_ratio_when_using_target_size=True,
+            )
+
+            # Extract individual modalities
+            if isinstance(preprocessed_images, list):
+                t1_data = preprocessed_images[0]
+                t2_data = preprocessed_images[1]
+            else:
+                # If returned as array, extract first two modalities
+                t1_data = preprocessed_images[0]
+                t2_data = preprocessed_images[1]
+
+        else:
+            # For NPY files, use original approach
+            t1_data = self._load_modality(sample["t1_path"], sample["format"])
+            t2_data = self._load_modality(sample["t2_path"], sample["format"])
+
+            # Apply Yucca preprocessing (crop+norm only, no resize)
+            t1_data = self._preprocess_volume_yucca_only(t1_data, sample["format"])
+            t2_data = self._preprocess_volume_yucca_only(t2_data, sample["format"])
+
+        # Load label
+        label = self._load_label(sample["label_path"])
+
+        # Ensure both modalities are numpy arrays for stacking
+        if hasattr(t1_data, 'get_fdata'):  # It's still a nibabel image
+            t1_data = t1_data.get_fdata()
+        if hasattr(t2_data, 'get_fdata'):  # It's still a nibabel image
+            t2_data = t2_data.get_fdata()
+
+        # Create data dict compatible with Yucca augmentation (EXACT same as dataset_fusion.py)
+        data_dict = {
+            "file_path": str(sample["t1_path"]),  # Use first modality path
+            "image": np.stack([t1_data, t2_data], axis=0),  # Stack modalities [2, D, H, W]
+            "label": np.array([label], dtype=np.float32),  # Label as array for Yucca compatibility
+        }
+
+        # For NPY files (already processed), skip CropPad to preserve original shape
+        # Only apply CropPad to NIfTI files that need preprocessing
+        metadata = {"foreground_locations": []}
+
+        # Skip CropPad for regression tasks with NPY files - they are already processed
+        # if data_dict["image"].shape[1:] != tuple(self.patch_size):
+        #     data_dict = self.croppad(data_dict, metadata)
+
+        # Apply additional transforms if specified (but skip spatial ones for regression)
+        if self.transform is not None:
+            # For regression, we typically don't want spatial transforms on the label
+            # Let's create a modified transform that only applies to the image
+            pass
+
+        # Convert to torch tensors manually for regression
+        import torch
+        data_dict["image"] = torch.from_numpy(data_dict["image"]).float()
+        data_dict["label"] = torch.tensor(data_dict["label"], dtype=torch.float32)
+
+        # Extract modalities from stacked image (Yucca format)
+        # data_dict["image"] should be [2, D, H, W] for stacked modalities
+        if data_dict["image"].ndim == 4 and data_dict["image"].shape[0] >= 2:
+            t1_tensor = data_dict["image"][0:1]  # [1, D, H, W]
+            t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
+        else:
+            raise ValueError(f"Unexpected image shape: {data_dict['image'].shape}. Expected 4D tensor with at least 2 modalities.")
+
+        label_tensor = data_dict["label"]
+
+        return {
+            "t1": t1_tensor,
+            "t2": t2_tensor,
+            "label": label_tensor,
+            "subject_id": sample["subject_id"],
+            "format": sample["format"]
+        }
+
+    def _load_modality(self, file_path: str, format_type: str) -> np.ndarray:
+        """Load modality data from file."""
+        if format_type == "npy":
+            return np.load(file_path)
+        elif format_type == "nii.gz":
+            # Return nibabel image directly to preserve metadata for Yucca
+            img = nib.load(file_path)
+            return img  # Return the nibabel image, not just the data
+        else:
+            raise ValueError(f"Unsupported format: {format_type}")
+
+    def _load_label(self, label_path: str) -> float:
+        """Load age label from file."""
+        with open(label_path, 'r') as f:
+            label_text = f.read().strip()
+            return float(label_text)
+
+    def _preprocess_volume_yucca_only(self, volume, format_type: str) -> np.ndarray:
+        """Apply Yucca preprocessing for crop+normalization ONLY (no resize)."""
+        if format_type == "nii.gz":
+            # Volume is already a nibabel image, use it directly
+
+            # Apply the same preprocessing as inference
+            preprocessed_images, _ = preprocess_case_for_training_without_label(
+                images=[volume],  # Use the nibabel image directly
+                normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
+                allow_missing_modalities=False,
+                crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
+                target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
+                target_size=None,  # This produces the correct natural shapes
+                keep_aspect_ratio_when_using_target_size=True,
+            )
+
+            # Normalize return type
+            if isinstance(preprocessed_images, list):
+                preprocessed_images = np.stack(preprocessed_images, axis=0)
+            if isinstance(preprocessed_images, np.ndarray) and preprocessed_images.ndim == 3:
+                preprocessed_images = preprocessed_images[None, ...]
+
+            result = preprocessed_images[0]
+            return result
+        elif format_type == "npy":
+            # NPY files are already preprocessed, return as-is
+            return volume
+        else:
+            raise ValueError(f"Unsupported format: {format_type}")
+
+    def _apply_stage2_preprocessing(self, volume: np.ndarray) -> np.ndarray:
+        """Apply Stage-2 preprocessing (crop/pad to target size)."""
+        return self._resize_volume(volume, self.patch_size)
+
+    def _apply_full_preprocessing(self, volume: np.ndarray) -> np.ndarray:
+        """Apply full preprocessing pipeline (Stage-1 + Stage-2)."""
+        # Stage-1: Basic preprocessing
+        volume = self._crop_to_nonzero(volume)
+        volume = self._volume_wise_znorm(volume)
+
+        # Stage-2: Resize to target size
+        volume = self._resize_volume(volume, self.patch_size)
+
+        return volume
+
+    def _crop_to_nonzero(self, volume: np.ndarray) -> np.ndarray:
+        """Crop volume to nonzero regions."""
+        nonzero_mask = volume != 0
+
+        if not np.any(nonzero_mask):
+            return volume
+
+        nonzero_coords = np.argwhere(nonzero_mask)
+        min_coords = nonzero_coords.min(axis=0)
+        max_coords = nonzero_coords.max(axis=0)
+
+        padding = 2
+        min_coords = np.maximum(min_coords - padding, 0)
+        max_coords = np.minimum(max_coords + padding + 1, np.array(volume.shape))
+
+        cropped = volume[
+            min_coords[0]:max_coords[0],
+            min_coords[1]:max_coords[1],
+            min_coords[2]:max_coords[2]
+        ]
+
+        return cropped
+
+    def _volume_wise_znorm(self, volume: np.ndarray) -> np.ndarray:
+        """Apply volume-wise z-score normalization."""
+        nonzero_mask = volume != 0
+        if not np.any(nonzero_mask):
+            return volume
+
+        nonzero_values = volume[nonzero_mask]
+        mean_val = np.mean(nonzero_values)
+        std_val = np.std(nonzero_values)
+
+        if std_val > 0:
+            normalized = np.zeros_like(volume, dtype=np.float32)
+            normalized[nonzero_mask] = (volume[nonzero_mask] - mean_val) / std_val
+            return normalized
+        else:
+            normalized = np.zeros_like(volume, dtype=np.float32)
+            normalized[nonzero_mask] = volume[nonzero_mask] - mean_val
+            return normalized
+
+    def _resize_volume(self, volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
+        """Resize volume with cropping/padding to exact target size."""
+        current_size = np.array(volume.shape, dtype=int)
+        target_size = np.array(target_size, dtype=int)
+
+        if np.array_equal(current_size, target_size):
+            return volume
+
+        # For each axis, crop or pad symmetrically
+        pad_width = []
+        crop_slices = []
+
+        for i in range(3):
+            cur = current_size[i]
+            tgt = target_size[i]
+            if cur == tgt:
+                pad_width.append((0, 0))
+                crop_slices.append(slice(None))
+            elif cur > tgt:
+                # Crop centrally
+                crop_before = (cur - tgt) // 2
+                crop_after = crop_before + tgt
+                pad_width.append((0, 0))
+                crop_slices.append(slice(crop_before, crop_after))
+            else:
+                # Need to pad symmetrically
+                pad_total = tgt - cur
+                pad_before = pad_total // 2
+                pad_after = pad_total - pad_before
+                pad_width.append((pad_before, pad_after))
+                crop_slices.append(slice(None))
+
+        # Apply cropping first
+        if any(c.start is not None or c.stop is not None for c in crop_slices):
+            volume = volume[tuple(crop_slices)]
+
+        # Apply padding if needed
+        if any(p != (0, 0) for p in pad_width):
+            volume = np.pad(volume, pad_width, mode='constant', constant_values=0)
+
+        return volume
+
+
+def create_data_loader(
+    data_root: str,
+    batch_size: int = 2,
+    num_workers: int = 4,
+    split: str = "train",
+    input_format: Optional[str] = None,
+    shuffle: bool = True,
+    drop_last: bool = False,
+) -> DataLoader:
+    """
+    Create a DataLoader for Task 3 dataset.
+
+    Args:
+        data_root: Root directory containing data
+        batch_size: Batch size
+        num_workers: Number of worker processes
+        split: Data split ("train", "val", "test")
+        input_format: Input format ("auto", "npy", "nii.gz")
+        shuffle: Whether to shuffle the data
+        drop_last: Whether to drop the last incomplete batch
+
+    Returns:
+        Configured DataLoader
+    """
+    dataset = Task3Dataset(
+        data_root=data_root,
+        split=split,
+        input_format=input_format,
+    )
+
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        pin_memory=True,
+        drop_last=drop_last,
+    )
+
+
+# =============================================================================
+# INFERENCE PREPROCESSING FUNCTIONS
+# =============================================================================
+
+def load_nifti_pair(
+    t1_path: Union[str, Path],
+    t2_path: Union[str, Path]
+) -> Tuple[nib.Nifti1Image, nib.Nifti1Image]:
+    """
+    Load T1/T2 NIfTI file pair.
+
+    Args:
+        t1_path: Path to T1 NIfTI file
+        t2_path: Path to T2 NIfTI file
+
+    Returns:
+        Tuple of (t1_img, t2_img) as nibabel images
+    """
+    t1_path = Path(t1_path)
+    t2_path = Path(t2_path)
+
+    logger.info(f"Loading NIfTI pair: {t1_path.name}, {t2_path.name}")
+
+    try:
+        t1_img = nib.load(str(t1_path))
+        t2_img = nib.load(str(t2_path))
+
+        if t1_img.get_fdata().shape != t2_img.get_fdata().shape:
+            logger.warning(f"T1 and T2 shapes don't match: T1{t1_img.shape} vs T2{t2_img.shape}")
+
+        logger.info(f"Loaded NIfTI pair: T1{t1_img.shape}, T2{t2_img.shape}")
+        return t1_img, t2_img
+
+    except Exception as e:
+        raise ValueError(f"Failed to load NIfTI files: {e}")
+
+
+def preprocess_for_inference(
+    volume: Union[np.ndarray, nib.Nifti1Image],
+    target_size: Tuple[int, int, int] = (256, 256, 32),
+) -> np.ndarray:
+    """
+    Preprocess single volume for inference using Yucca augmentation pipeline.
+
+    EXACT same as training pipeline: Yucca crop+norm + Yucca crop/pad to patch size.
+    """
+    # Use EXACT patch size from old config
+    patch_size = OLD_TASK3_CONFIG["patch_size"]
+
+    # Create nibabel image if needed
+    if not hasattr(volume, 'get_fdata'):
+        volume = nib.Nifti1Image(volume, np.eye(4))
+
+    # Step 1: Yucca preprocessing EXACTLY like original fomo3_fusion.py
+    images = [volume]
+    preprocessed_images, _ = preprocess_case_for_training_without_label(
+        images=images,
+        normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
+        allow_missing_modalities=False,
+        crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
+        target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
+        target_size=None,  # EXACT: None for natural shapes like (258, 216, 26)
+        keep_aspect_ratio_when_using_target_size=True,
+    )
+
+    # Normalize return type
+    if isinstance(preprocessed_images, list):
+        preprocessed_images = np.stack(preprocessed_images, axis=0)
+    if isinstance(preprocessed_images, np.ndarray) and preprocessed_images.ndim == 3:
+        preprocessed_images = preprocessed_images[None, ...]
+
+    # Get Yucca result
+    yucca_result = preprocessed_images[0]  # Crop+norm only result
+
+    # Apply target size if different from current shape
+    if target_size is not None and yucca_result.shape != target_size:
+        # Use Yucca's CropPad to resize to target size
+        # CropPad expects a 4D image (batch, depth, height, width)
+        if yucca_result.ndim == 3:
+            yucca_result = yucca_result[None, ...]  # Add batch dimension
+
+        # CropPad expects a data dictionary format
+        # Create a 4D label with the same batch and spatial dimensions as the image
+        dummy_label = np.zeros((yucca_result.shape[0], yucca_result.shape[1], yucca_result.shape[2], yucca_result.shape[3]), dtype=np.float32)
+        data_dict = {
+            "image": yucca_result,
+            "label": dummy_label,  # 4D dummy label for CropPad
+        }
+        metadata = {"foreground_locations": []}
+
+        croppad = CropPad(patch_size=target_size)
+        resized_dict = croppad(data_dict, metadata)
+        yucca_result = resized_dict["image"]
+
+        # Remove batch dimension if it was added
+        if yucca_result.ndim == 4 and yucca_result.shape[0] == 1:
+            yucca_result = yucca_result[0]
+
+    return yucca_result
+
+
+def preprocess_pair_for_inference(
+    t1_path: Union[str, Path],
+    t2_path: Union[str, Path]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Preprocess T1/T2 pair for inference using Yucca augmentation pipeline.
+
+    Processes both modalities together (like dataset) to ensure consistency.
+    """
+    # Load both NIfTI images
+    t1_img = nib.load(str(t1_path))
+    t2_img = nib.load(str(t2_path))
+
+    # Process BOTH modalities together (same as dataset)
+    preprocessed_images, _ = preprocess_case_for_training_without_label(
+        images=[t1_img, t2_img],  # Process both together
+        normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
+        allow_missing_modalities=False,
+        crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
+        target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
+        target_size=None,  # EXACT: None for natural shapes like (258, 216, 26)
+        keep_aspect_ratio_when_using_target_size=True,
+    )
+
+    # Extract individual modalities
+    if isinstance(preprocessed_images, list):
+        t1_data = preprocessed_images[0]
+        t2_data = preprocessed_images[1]
+    else:
+        # If returned as array, extract first two modalities
+        t1_data = preprocessed_images[0]
+        t2_data = preprocessed_images[1]
+
+    return t1_data, t2_data
+
+
+
+
+
+def _apply_full_preprocessing(volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
+    """Apply full preprocessing pipeline."""
+    volume = volume.astype(np.float32)
+
+    # Stage-1 preprocessing
+    volume = _crop_to_nonzero(volume)
+    volume = _volume_wise_znorm(volume)
+
+    # Stage-2 preprocessing
+    volume = _resize_volume_inference(volume, target_size)
+
+    return volume
+
+
+def _crop_to_nonzero(volume: np.ndarray) -> np.ndarray:
+    """Crop volume to nonzero regions."""
+    nonzero_mask = volume != 0
+
+    if not np.any(nonzero_mask):
+        return volume
+
+    nonzero_coords = np.argwhere(nonzero_mask)
+    min_coords = nonzero_coords.min(axis=0)
+    max_coords = nonzero_coords.max(axis=0)
+
+    padding = 2
+    min_coords = np.maximum(min_coords - padding, 0)
+    max_coords = np.minimum(max_coords + padding + 1, np.array(volume.shape))
+
+    cropped = volume[
+        min_coords[0]:max_coords[0],
+        min_coords[1]:max_coords[1],
+        min_coords[2]:max_coords[2]
+    ]
+
+    return cropped
+
+
+def _volume_wise_znorm(volume: np.ndarray) -> np.ndarray:
+    """Apply volume-wise z-score normalization."""
+    nonzero_mask = volume != 0
+    if not np.any(nonzero_mask):
+        return volume
+
+    nonzero_values = volume[nonzero_mask]
+    mean_val = np.mean(nonzero_values)
+    std_val = np.std(nonzero_values)
+
+    if std_val > 0:
+        normalized = np.zeros_like(volume, dtype=np.float32)
+        normalized[nonzero_mask] = (volume[nonzero_mask] - mean_val) / std_val
+        return normalized
+    else:
+        normalized = np.zeros_like(volume, dtype=np.float32)
+        normalized[nonzero_mask] = volume[nonzero_mask] - mean_val
+        return normalized
+
+
+def _resize_volume_inference(volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
+    """Resize volume for inference with cropping/padding."""
+    current_size = np.array(volume.shape, dtype=int)
+    target_size = np.array(target_size, dtype=int)
+
+    if np.array_equal(current_size, target_size):
+        return volume
+
+    # For each axis, crop or pad symmetrically
+    pad_width = []
+    crop_slices = []
+
+    for i in range(3):
+        cur = current_size[i]
+        tgt = target_size[i]
+        if cur == tgt:
+            pad_width.append((0, 0))
+            crop_slices.append(slice(None))
+        elif cur > tgt:
+            # Crop centrally
+            crop_before = (cur - tgt) // 2
+            crop_after = crop_before + tgt
+            pad_width.append((0, 0))
+            crop_slices.append(slice(crop_before, crop_after))
+        else:
+            # Need to pad symmetrically
+            pad_total = tgt - cur
+            pad_before = pad_total // 2
+            pad_after = pad_total - pad_before
+            pad_width.append((pad_before, pad_after))
+            crop_slices.append(slice(None))
+
+    # Apply cropping first
+    if any(c.start is not None or c.stop is not None for c in crop_slices):
+        volume = volume[tuple(crop_slices)]
+
+    # Apply padding if needed
+    if any(p != (0, 0) for p in pad_width):
+        volume = np.pad(volume, pad_width, mode='constant', constant_values=0)
+
+    return volume
+
+
+def _manual_crop_pad_to_target(volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
+    """Manually crop/pad volume to target size (fallback for Yucca issues)."""
+    current_size = np.array(volume.shape, dtype=int)
+    target_size = np.array(target_size, dtype=int)
+
+    if np.array_equal(current_size, target_size):
+        return volume
+
+    # For each axis, crop or pad symmetrically
+    pad_width = []
+    crop_slices = []
+
+    for i in range(3):
+        cur = current_size[i]
+        tgt = target_size[i]
+        if cur == tgt:
+            pad_width.append((0, 0))
+            crop_slices.append(slice(None))
+        elif cur > tgt:
+            # Crop centrally
+            crop_before = (cur - tgt) // 2
+            crop_after = crop_before + tgt
+            pad_width.append((0, 0))
+            crop_slices.append(slice(crop_before, crop_after))
+        else:
+            # Need to pad symmetrically
+            pad_total = tgt - cur
+            pad_before = pad_total // 2
+            pad_after = pad_total - pad_before
+            pad_width.append((pad_before, pad_after))
+            crop_slices.append(slice(None))
+
+    # Apply cropping first
+    if any(c.start is not None or c.stop is not None for c in crop_slices):
+        volume = volume[tuple(crop_slices)]
+
+    # Apply padding if needed
+    if any(p != (0, 0) for p in pad_width):
+        volume = np.pad(volume, pad_width, mode='constant', constant_values=0)
+
+    return volume
+
+
+def discover_subjects(data_dir: Union[str, Path]) -> List[Dict[str, str]]:
+    """
+    Discover subjects in data directory.
+
+    Args:
+        data_dir: Directory containing subject subdirectories
+
+    Returns:
+        List of dictionaries with subject information
+    """
+    data_dir = Path(data_dir)
+    subjects = []
+
+    # Look for subject directories
+    for item in sorted(data_dir.iterdir()):
+        if not item.is_dir():
+            continue
+
+        subject_id = item.name
+
+        # Check for NPY format
+        t1_npy = item / "T1.npy"
+        t2_npy = item / "T2.npy"
+        label_file = item / "label.txt"
+
+        if t1_npy.exists() and t2_npy.exists() and label_file.exists():
+            subjects.append({
+                "subject_id": subject_id,
+                "t1_path": str(t1_npy),
+                "t2_path": str(t2_npy),
+                "label_path": str(label_file),
+                "format": "npy"
+            })
+            continue
+
+        # Check for NIfTI format
+        session_dirs = [d for d in item.iterdir() if d.is_dir() and d.name.startswith("ses_")]
+        for session_dir in session_dirs:
+            t1_nii = session_dir / "t1.nii.gz"
+            t2_nii = session_dir / "t2.nii.gz"
+
+            if t1_nii.exists() and t2_nii.exists():
+                label_file = item / "label.txt"
+                if not label_file.exists():
+                    label_file = session_dir / "label.txt"
+
+                if label_file.exists():
+                    subjects.append({
+                        "subject_id": subject_id,
+                        "session_id": session_dir.name,
+                        "t1_path": str(t1_nii),
+                        "t2_path": str(t2_nii),
+                        "label_path": str(label_file),
+                        "format": "nii.gz"
+                    })
+                    break
+
+    logger.info(f"Discovered {len(subjects)} subjects")
+    return subjects
+
+
+# =============================================================================
+# UTILITY FUNCTIONS
+# =============================================================================
+
+def normalize_age(age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
+    """Normalize age for training."""
+    return (age - age_mean) / age_std
+
+
+def denormalize_age(normalized_age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
+    """Denormalize age for inference."""
+    return normalized_age * age_std + age_mean
+
+
+def compute_batch_statistics(batch: Dict[str, torch.Tensor]) -> Dict[str, float]:
+    """Compute statistics for a batch of data."""
+    t1_data = batch['t1'].numpy()
+    t2_data = batch['t2'].numpy()
+    labels = batch['label'].numpy()
+
+    return {
+        't1_mean': float(np.mean(t1_data)),
+        't1_std': float(np.std(t1_data)),
+        't1_min': float(np.min(t1_data)),
+        't1_max': float(np.max(t1_data)),
+        't2_mean': float(np.mean(t2_data)),
+        't2_std': float(np.std(t2_data)),
+        't2_min': float(np.min(t2_data)),
+        't2_max': float(np.max(t2_data)),
+        'age_mean': float(np.mean(labels)),
+        'age_std': float(np.std(labels)),
+        'age_min': float(np.min(labels)),
+        'age_max': float(np.max(labels)),
+    }
+
+
+

@@ -1,17 +1,11 @@
 """
-Task 3 Configuration - Simplified and Static
+Task 3 Configuration - Compact and Minimal
 
-This module provides a hard-coded configuration for Task 3 (Brain Age Regression)
-that eliminates the complex dynamic parameters from the original implementation.
-
-Key Changes:
-- Removed fusion_mode, fusion_type, modality_mapping parameters
-- Hard-coded T1/T2 dual-modality architecture
-- Fixed hyperparameters for reproducible results
-- Simplified configuration structure
+Consolidated configuration for Task 3 (Brain Age Regression) with T1/T2 modalities.
+All parameters are hard-coded for reproducibility and simplicity.
 """
 
-from typing import Dict, Any, Tuple, List
+from typing import Dict, Any, List, Tuple
 import os
 
 # =============================================================================
@@ -19,134 +13,201 @@ import os
 # =============================================================================
 
 TASK3_CONFIG: Dict[str, Any] = {
-    # ========================================================================
     # Basic Task Information
-    # ========================================================================
     "task_name": "Task003_FOMO3",
     "task_type": "regression",
     "task_description": "Brain Age Regression using T1 and T2 MRI modalities",
-    
-    # ========================================================================
-    # Modality Configuration (Hard-coded, no dynamic mapping)
-    # ========================================================================
+
+    # Modality Configuration (Hard-coded T1/T2)
     "modalities": ("T1", "T2"),
     "num_modalities": 2,
-    "modality_order": ["T1", "T2"],  # Fixed order for consistency
-    
-    # ========================================================================
-    # Model Architecture (Hard-coded, no dynamic loading)
-    # ========================================================================
+    "modality_order": ["T1", "T2"],
+
+    # Model Architecture
     "model_architecture": "unet_xl",
-    "fusion_type": "attention",  # Fixed fusion strategy
+    "fusion_type": "attention",
     "use_multi_encoder": True,
     "encoder_architecture": "unet_xl",
-    
-    # ========================================================================
+
     # Data Processing Configuration
-    # ========================================================================
     "crop_to_nonzero": True,
     "deep_supervision": False,
     "keep_aspect_ratio": True,
     "norm_op": "volume_wise_znorm",
-    
-    # ========================================================================
+
     # Output Configuration
-    # ========================================================================
-    "num_classes": 1,  # Single continuous output (age)
+    "num_classes": 1,
     "output_type": "regression",
     "label_extension": ".txt",
     "labels": {"regression": "Age"},
-    
-    # ========================================================================
-    # Spatial Configuration (Fixed for Task 3)
-    # ========================================================================
+
+    # Spatial Configuration
     "target_spacing": [0.5078, 0.7917, 6.0000],  # mm
     "target_size": [256, 256, 32],
     "patch_size": [256, 256, 32],
     "voxel_spacing": [0.5078, 0.7917, 6.0000],
-    
-    # ========================================================================
+
     # Training Configuration
-    # ========================================================================
     "batch_size": 2,
     "num_workers": 4,
     "epochs": 100,
     "learning_rate": 1e-4,
     "weight_decay": 1e-5,
-    
-    # ========================================================================
+
     # Loss and Metrics Configuration
-    # ========================================================================
-    "loss_type": "mae",  # Mean Absolute Error for regression
-    "loss_weights": None,  # Not applicable for regression
+    "loss_type": "mae",
+    "loss_weights": None,
     "metrics": ["mae", "mse", "correlation", "r2"],
-    
-    # ========================================================================
-    # Age Normalization (Fixed values from current implementation)
-    # ========================================================================
+
+    # Age Normalization
     "age_normalization": True,
     "age_mean": 61.87,
     "age_std": 15.09,
-    
-    # ========================================================================
-    # Augmentation Configuration (Yucca basic preset)
-    # ========================================================================
-    "augmentation_preset": "basic",
-    "augmentation_params": {
-        "spatial_transforms": True,
-        "intensity_transforms": True,
-        "noise_transforms": False,
-        "blur_transforms": False,
-    },
-    
-    # ========================================================================
+
     # Validation Configuration
-    # ========================================================================
     "validation_split": 0.2,
     "k_folds": 5,
-    "stratified_splitting": True,  # Age-stratified for regression
-    
-    # ========================================================================
-    # Test-Time Augmentation (Aligned with training)
-    # ========================================================================
+    "stratified_splitting": True,
+
+    # Test-Time Augmentation
     "tta_enabled": True,
-    "tta_views": 4,  # Reduced from current implementation
-    "tta_offsets": 2,  # Reduced from current implementation
-    "tta_offset_frac": 0.2,  # Reduced from current implementation
-    
-    # ========================================================================
+    "tta_views": 4,
+    "tta_offsets": 2,
+    "tta_offset_frac": 0.2,
+
     # Pretrained Weights Configuration
-    # ========================================================================
-    "use_pretrained_weights": True,  # Master toggle for loading pretrained weights
+    "use_pretrained_weights": True,
     "pretrained_ckpt_paths": {
-        "t1": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt",  # Path to T1 pretrained checkpoint
-        "t2": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t2.ckpt"   # Path to T2 pretrained checkpoint
+        "t1": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt",
+        "t2": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t2.ckpt"
     },
-    "pretrained_weight_strict": False,  # Allow partial weight loading
-    "pretrained_weight_verbose": True,  # Log weight loading details
-    
-    # ========================================================================
+    "pretrained_weight_strict": False,
+    "pretrained_weight_verbose": True,
+
     # Early Stopping Configuration
-    # ========================================================================
     "early_stopping": True,
     "early_stopping_patience": 15,
     "early_stopping_monitor": "val/mae",
     "early_stopping_mode": "min",
-    
-    # ========================================================================
+
     # Hardware Configuration
-    # ========================================================================
     "precision": "bf16-mixed",
     "num_devices": 2,
     "gradient_clip_val": 1.0,
     "gradient_clip_algo": "norm",
-    
-    # ========================================================================
+
     # Data Paths (Will be overridden by training script)
-    # ========================================================================
-    "data_dir": None,  # Set at runtime
-    "save_dir": None,  # Set at runtime
-    "pretrained_weights_path": None,  # Set at runtime
+    "data_dir": None,
+    "save_dir": None,
+    "pretrained_weights_path": None,
+}
+
+# =============================================================================
+# MODEL ARCHITECTURE HYPERPARAMETERS
+# =============================================================================
+
+MODEL_HYPERPARAMS = {
+    # UNet-XL Architecture
+    "unet_xl": {
+        "starting_filters": 64,
+        "max_filters": 512,
+        "depth": 5,
+        "conv_kernel_size": 3,
+        "pool_kernel_size": 2,
+        "dropout_rate": 0.1,
+        "batch_norm": True,
+        "group_norm": False,
+    },
+
+    # Attention Fusion
+    "attention_fusion": {
+        "attention_heads": 8,
+        "attention_dropout": 0.1,
+        "fusion_channels": 256,
+        "use_gamma": True,
+        "use_null_token": False,
+        "attention_type": "hybrid",
+    },
+
+    # Regression Head
+    "regression_head": {
+        "hidden_layers": [512, 256, 128],
+        "dropout_rate": 0.2,
+        "activation": "relu",
+        "output_activation": None,
+    }
+}
+
+# =============================================================================
+# TRAINING HYPERPARAMETERS
+# =============================================================================
+
+TRAINING_HYPERPARAMS = {
+    # Basic Training
+    "epochs": 100,
+    "batch_size": 2,
+    "num_workers": 4,
+    "pin_memory": True,
+    "persistent_workers": True,
+
+    # Learning Rate Schedule
+    "learning_rate": 1e-4,
+    "weight_decay": 1e-5,
+    "lr_scheduler": "cosine_annealing",
+    "lr_warmup_epochs": 5,
+    "lr_warmup_factor": 0.1,
+    "min_lr": 1e-6,
+
+    # Phase-based Training
+    "phase1_epochs": 4,
+    "phase1_head_lr": 1e-3,
+    "phase1_encoder_lr": 0.0,
+
+    "phase2_epochs": 96,
+    "phase2_head_lr": 3e-4,
+    "phase2_encoder_lr": 3e-5,
+
+    # Optimization
+    "optimizer": "adamw",
+    "adam_beta1": 0.9,
+    "adam_beta2": 0.999,
+    "adam_epsilon": 1e-8,
+
+    # Gradient Handling
+    "gradient_clip_val": 1.0,
+    "gradient_clip_algo": "norm",
+    "accumulate_grad_batches": 1,
+
+    # Mixed Precision
+    "precision": "bf16-mixed",
+    "amp_backend": "native",
+}
+
+# =============================================================================
+# DATA PROCESSING HYPERPARAMETERS
+# =============================================================================
+
+DATA_PROCESSING_HYPERPARAMS = {
+    # Preprocessing
+    "crop_to_nonzero": True,
+    "normalize_intensities": True,
+    "intensity_clip_range": [0.5, 99.5],  # Percentiles
+
+    # Augmentation (when enabled)
+    "augmentation": {
+        "rotation_range": [-10, 10],
+        "scale_range": [0.9, 1.1],
+        "flip_probability": 0.5,
+        "elastic_deformation": False,
+    },
+
+    # Patch Extraction
+    "patch_overlap": 0.5,
+    "min_patch_coverage": 0.1,
+
+    # Caching
+    "cache_dataset": True,
+    "cache_dir": "./cache",
 }
 
 # =============================================================================
@@ -156,47 +217,47 @@ TASK3_CONFIG: Dict[str, Any] = {
 def validate_task3_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]:
     """
     Validate that the Task 3 configuration is correct and complete.
-    
+
     Args:
         config: Configuration dictionary to validate
-        
+
     Returns:
         Tuple of (is_valid, errors_list)
     """
     errors = []
-    
+
     try:
         required_keys = [
             "task_name", "task_type", "modalities", "model_architecture",
             "fusion_type", "patch_size", "target_spacing", "loss_type"
         ]
-        
+
         # Check required keys
         for key in required_keys:
             if key not in config:
                 errors.append(f"Missing required configuration key: {key}")
-        
+
         # Validate modalities
         if config.get("modalities") != ("T1", "T2"):
             errors.append("Task 3 must have exactly T1 and T2 modalities")
-        
+
         # Validate task type
         if config.get("task_type") != "regression":
             errors.append("Task 3 must be regression task")
-        
+
         # Validate model architecture
         if config.get("model_architecture") != "unet_xl":
             errors.append("Task 3 must use UNet-XL architecture")
-        
+
         # Validate fusion type
         if config.get("fusion_type") != "attention":
             errors.append("Task 3 must use attention fusion")
-        
+
         # Validate patch size
         expected_patch_size = [256, 256, 32]
         if config.get("patch_size") != expected_patch_size:
             errors.append(f"Task 3 patch size must be {expected_patch_size}")
-        
+
         # Validate pretrained weights configuration
         if config.get("use_pretrained_weights", False):
             pretrained_paths = config.get("pretrained_ckpt_paths", {})
@@ -208,9 +269,9 @@ def validate_task3_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]:
                         errors.append(f"Pretrained path for {modality} must be a string")
                     elif config.get("use_pretrained_weights") and not os.path.exists(path):
                         errors.append(f"Pretrained checkpoint not found: {path}")
-        
+
         return len(errors) == 0, errors
-        
+
     except Exception as e:
         errors.append(f"Configuration validation error: {e}")
         return False, errors
@@ -218,19 +279,29 @@ def validate_task3_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]:
 def get_task3_config() -> Dict[str, Any]:
     """
     Get the validated Task 3 configuration.
-    
+
     Returns:
         Validated configuration dictionary
-        
+
     Raises:
         ValueError: If configuration validation fails
     """
-    import copy
-    config = copy.deepcopy(TASK3_CONFIG)  # Use deep copy to avoid mutations
-    is_valid, errors = validate_task3_config(config)
+    is_valid, errors = validate_task3_config(TASK3_CONFIG)
     if not is_valid:
         raise ValueError(f"Task 3 configuration validation failed: {errors}")
-    return config
+    return TASK3_CONFIG
+
+def get_model_hyperparams() -> Dict[str, Any]:
+    """Get model architecture hyperparameters."""
+    return MODEL_HYPERPARAMS
+
+def get_training_hyperparams() -> Dict[str, Any]:
+    """Get training hyperparameters."""
+    return TRAINING_HYPERPARAMS
+
+def get_data_processing_hyperparams() -> Dict[str, Any]:
+    """Get data processing hyperparameters."""
+    return DATA_PROCESSING_HYPERPARAMS
 
 # =============================================================================
 # CONFIGURATION UTILITIES
@@ -239,7 +310,7 @@ def get_task3_config() -> Dict[str, Any]:
 def print_task3_config_summary():
     """Print a summary of the Task 3 configuration."""
     config = get_task3_config()
-    
+
     print("=" * 60)
     print("TASK 3 CONFIGURATION SUMMARY")
     print("=" * 60)
@@ -254,6 +325,36 @@ def print_task3_config_summary():
     print(f"K-Folds: {config['k_folds']}")
     print(f"TTA: {config['tta_views']} views, {config['tta_offsets']} offsets")
     print("=" * 60)
+
+
+def normalize_age(age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
+    """
+    Normalize age for training.
+
+    Args:
+        age: Raw age value
+        age_mean: Mean age for normalization
+        age_std: Standard deviation for normalization
+
+    Returns:
+        Normalized age value
+    """
+    return (age - age_mean) / age_std
+
+
+def denormalize_age(normalized_age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
+    """
+    Denormalize age for inference.
+
+    Args:
+        normalized_age: Normalized age value
+        age_mean: Mean age for denormalization
+        age_std: Standard deviation for denormalization
+
+    Returns:
+        Raw age value
+    """
+    return normalized_age * age_std + age_mean
 
 if __name__ == "__main__":
     # Test configuration validation

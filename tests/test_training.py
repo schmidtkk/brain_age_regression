@@ -1,8 +1,5 @@
 """
-Unit Tests for Task 3 Training Module
-
-This module tests the training pipeline functionality for Task 3
-(Brain Age Regression).
+Unit tests for training.py
 """
 
 import unittest
@@ -11,440 +8,355 @@ import os
 import torch
 import numpy as np
 from pathlib import Path
-
-# Add project root to path
+from unittest.mock import patch, MagicMock
 import sys
-project_root = Path(__file__).parent.parent.parent
-sys.path.append(str(project_root))
+sys.path.insert(0, '/home/weidongguo/workspace/fomo2025/baseline-codebase-main')
 
 from task3.training import (
-    Task3Trainer,
-    create_task3_trainer,
-    create_task3_callbacks,
-    create_task3_logger
+    Task3LightningModule,
+    create_kfold_split,
+    train_single_fold,
+    train_kfold_cv
 )
-from task3.config import get_task3_config, get_task3_hyperparams
 
 
-class TestTask3Trainer(unittest.TestCase):
-    """Test Task 3 trainer functionality."""
-    
+class TestTask3LightningModule(unittest.TestCase):
+    """Test cases for Task3LightningModule."""
+
     def setUp(self):
         """Set up test fixtures."""
-        self.config = get_task3_config()
-        self.hyperparams = get_task3_hyperparams()
-        self.fold_index = 0
-        
-        # Create trainer
-        self.trainer = create_task3_trainer(
-            fold_index=self.fold_index,
-            config=self.config
-        )
-    
-    def test_trainer_creation(self):
-        """Test trainer creation."""
-        self.assertIsInstance(self.trainer, Task3Trainer)
-        self.assertEqual(self.trainer.fold_index, self.fold_index)
-        self.assertIsNotNone(self.trainer.model)
-        self.assertIsNotNone(self.trainer.tta_manager)
-    
-    def test_trainer_configuration(self):
-        """Test trainer configuration."""
-        # Check that configuration is loaded
-        self.assertIsNotNone(self.trainer.config)
-        self.assertIsNotNone(self.trainer.hyperparams)
-        
-        # Check key configuration values
-        self.assertEqual(self.trainer.config["task_name"], "Task003_FOMO3")
-        self.assertEqual(self.trainer.config["modalities"], ("T1", "T2"))
-        self.assertTrue(self.trainer.config["tta_enabled"])
-    
-    def test_trainer_model(self):
-        """Test trainer model."""
-        # Check model type
-        self.assertIsNotNone(self.trainer.model)
-        
-        # Check model parameters
-        total_params = sum(p.numel() for p in self.trainer.model.parameters())
-        self.assertGreater(total_params, 80_000_000)  # At least 80M parameters
-        
-        # Check model is in training mode
-        self.assertTrue(self.trainer.model.training)
-    
-    def test_trainer_tta_manager(self):
-        """Test trainer TTA manager."""
-        # Check TTA manager
-        self.assertIsNotNone(self.trainer.tta_manager)
-        self.assertTrue(self.trainer.tta_manager.tta_enabled)
-        
-        # Check TTA configuration
-        tta_info = self.trainer.tta_manager.get_tta_info()
-        self.assertIn("tta_enabled", tta_info)
-        self.assertTrue(tta_info["tta_enabled"])
-    
-    def test_trainer_metrics(self):
-        """Test trainer metrics initialization."""
-        # Check that metrics are initialized
-        self.assertIsNotNone(self.trainer.train_mae)
-        self.assertIsNotNone(self.trainer.train_mse)
-        self.assertIsNotNone(self.trainer.val_mae)
-        self.assertIsNotNone(self.trainer.val_mse)
-        
-        # Check metric types
-        self.assertIsInstance(self.trainer.train_mae, torch.nn.Module)
-        self.assertIsInstance(self.trainer.train_mse, torch.nn.Module)
-        self.assertIsInstance(self.trainer.val_mae, torch.nn.Module)
-        self.assertIsInstance(self.trainer.val_mse, torch.nn.Module)
-    
-    def test_trainer_age_normalization(self):
-        """Test trainer age normalization."""
-        # Check age normalization parameters
-        self.assertEqual(self.trainer.age_mean, 61.87)
-        self.assertEqual(self.trainer.age_std, 15.09)
-        self.assertTrue(self.trainer.age_normalization)
-    
-    def test_trainer_forward_pass(self):
-        """Test trainer forward pass."""
-        # Create test inputs
-        batch_size = 2
-        patch_size = [64, 64, 32]  # Small size for testing
-        
-        t1_input = torch.randn(batch_size, 1, *patch_size)
-        t2_input = torch.randn(batch_size, 1, *patch_size)
-        
-        # Test forward pass
-        with torch.no_grad():
-            output = self.trainer.forward(t1_input, t2_input)
-        
-        # Check output
-        self.assertEqual(output.shape, (batch_size,))
-        self.assertEqual(output.dtype, torch.float32)
-    
-    def test_trainer_training_step(self):
-        """Test trainer training step."""
-        # Create test batch
-        batch_size = 2
-        patch_size = [64, 64, 32]
-        
+        # Use the actual task3 config but disable pretrained weights for testing
+        from task3task3_config import TASK3_CONFIG
+        self.config = TASK3_CONFIG.copy()
+        self.config["use_pretrained_weights"] = False
+        self.config["pretrained_ckpt_paths"] = {}
+
+    def test_module_init(self):
+        """Test lightning module initialization."""
+        module = Task3LightningModule(self.config)
+
+        self.assertIsNotNone(module.model)
+        self.assertEqual(module.config["patch_size"], [256, 256, 32])
+        self.assertEqual(module.age_mean, 61.87)
+        self.assertEqual(module.age_std, 15.09)
+
+    def test_forward_pass(self):
+        """Test forward pass."""
+        module = Task3LightningModule(self.config)
+
+        t1 = torch.randn(2, 1, 256, 256, 32)
+        t2 = torch.randn(2, 1, 256, 256, 32)
+
+        output = module(t1, t2)
+        self.assertEqual(output.shape, (2, 1))
+
+    def test_training_step(self):
+        """Test training step."""
+        module = Task3LightningModule(self.config)
+
         batch = {
-            "t1": torch.randn(batch_size, 1, *patch_size),
-            "t2": torch.randn(batch_size, 1, *patch_size),
-            "label": torch.randn(batch_size, 1) * 15.09 + 61.87  # Normalized ages
+            't1': torch.randn(2, 1, 256, 256, 32),
+            't2': torch.randn(2, 1, 256, 256, 32),
+            'label': torch.tensor([[65.0], [70.0]], dtype=torch.float32)
         }
-        
-        # Test training step
-        result = self.trainer.training_step(batch, batch_idx=0)
-        
-        # Check result structure
-        required_keys = ["loss", "mae", "mse", "predictions", "targets"]
+
+        loss = module.training_step(batch, 0)
+
+        self.assertIsInstance(loss, torch.Tensor)
+        self.assertGreater(loss.item(), 0)
+
+    def test_validation_step(self):
+        """Test validation step."""
+        module = Task3LightningModule(self.config)
+
+        batch = {
+            't1': torch.randn(2, 1, 256, 256, 32),
+            't2': torch.randn(2, 1, 256, 256, 32),
+            'label': torch.tensor([[65.0], [70.0]], dtype=torch.float32)
+        }
+
+        result = module.validation_step(batch, 0)
+
+        required_keys = ['mae', 'rmse', 'predictions', 'targets']
         for key in required_keys:
             self.assertIn(key, result)
-        
-        # Check result types
-        self.assertIsInstance(result["loss"], torch.Tensor)
-        self.assertIsInstance(result["mae"], torch.Tensor)
-        self.assertIsInstance(result["mse"], torch.Tensor)
-        self.assertIsInstance(result["predictions"], torch.Tensor)
-        self.assertIsInstance(result["targets"], torch.Tensor)
-        
-        # Check shapes
-        self.assertEqual(result["predictions"].shape, (batch_size,))
-        self.assertEqual(result["targets"].shape, (batch_size,))
-        
-        # Check that loss is scalar
-        self.assertEqual(result["loss"].dim(), 0)
-    
-    def test_trainer_validation_step(self):
-        """Test trainer validation step."""
-        # Create test batch
-        batch_size = 2
-        patch_size = [64, 64, 32]
-        
-        batch = {
-            "t1": torch.randn(batch_size, 1, *patch_size),
-            "t2": torch.randn(batch_size, 1, *patch_size),
-            "label": torch.randn(batch_size, 1) * 15.09 + 61.87  # Normalized ages
-        }
-        
-        # Test validation step
-        result = self.trainer.validation_step(batch, batch_idx=0)
-        
-        # Check result structure
-        required_keys = ["mae", "mse", "predictions", "targets"]
-        for key in required_keys:
-            self.assertIn(key, result)
-        
-        # Check result types
-        self.assertIsInstance(result["mae"], torch.Tensor)
-        self.assertIsInstance(result["mse"], torch.Tensor)
-        self.assertIsInstance(result["predictions"], torch.Tensor)
-        self.assertIsInstance(result["targets"], torch.Tensor)
-        
-        # Check shapes
-        self.assertEqual(result["predictions"].shape, (batch_size,))
-        self.assertEqual(result["targets"].shape, (batch_size,))
-    
-    def test_trainer_optimizer_configuration(self):
-        """Test trainer optimizer configuration."""
-        # Get optimizers
-        optimizers = self.trainer.configure_optimizers()
-        
-        # Check structure
-        self.assertIn("optimizer", optimizers)
-        self.assertIn("lr_scheduler", optimizers)
-        
-        # Check optimizer
-        optimizer = optimizers["optimizer"]
-        self.assertIsInstance(optimizer, torch.optim.AdamW)
-        
-        # Check learning rate
-        expected_lr = self.hyperparams["TRAINING_HYPERPARAMS"]["learning_rate"]
-        self.assertEqual(optimizer.param_groups[0]["lr"], expected_lr)
-        
-        # Check weight decay
-        expected_wd = self.hyperparams["TRAINING_HYPERPARAMS"]["weight_decay"]
-        self.assertEqual(optimizer.param_groups[0]["weight_decay"], expected_wd)
-        
-        # Check scheduler
-        scheduler_config = optimizers["lr_scheduler"]
-        self.assertIn("scheduler", scheduler_config)
-        self.assertIn("monitor", scheduler_config)
-        self.assertIn("frequency", scheduler_config)
-        
-        scheduler = scheduler_config["scheduler"]
-        self.assertIsInstance(scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau)
-    
-    def test_trainer_callbacks(self):
-        """Test trainer callback creation."""
-        # Create callbacks
-        callbacks = create_task3_callbacks(self.config)
-        
-        # Check that callbacks are created
-        self.assertIsInstance(callbacks, list)
-        self.assertGreater(len(callbacks), 0)
-        
-        # Check callback types
-        from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor
-        
-        callback_types = [type(callback) for callback in callbacks]
-        self.assertIn(ModelCheckpoint, callback_types)
-        self.assertIn(EarlyStopping, callback_types)
-        self.assertIn(LearningRateMonitor, callback_types)
-    
-    def test_trainer_logger(self):
-        """Test trainer logger creation."""
-        # Create logger
-        logger = create_task3_logger(self.config, self.fold_index)
-        
-        # Check logger type
-        from lightning.pytorch.loggers import TensorBoardLogger
-        self.assertIsInstance(logger, TensorBoardLogger)
-        
-        # Check logger name
-        expected_name = f"task3_fold_{self.fold_index + 1}"
-        self.assertEqual(logger.name, expected_name)
-    
-    def test_trainer_lifecycle_hooks(self):
-        """Test trainer lifecycle hooks."""
-        # Mock the trainer attribute to avoid RuntimeError
-        from unittest.mock import MagicMock
+
+        self.assertEqual(result['predictions'].shape, (2,))
+        self.assertEqual(result['targets'].shape, (2,))
+
+    def test_configure_optimizers(self):
+        """Test optimizer configuration."""
+        module = Task3LightningModule(self.config)
+
+        optim_config = module.configure_optimizers()
+
+        self.assertIn("optimizer", optim_config)
+        self.assertIn("lr_scheduler", optim_config)
+
+        self.assertIsInstance(optim_config["optimizer"], torch.optim.Optimizer)
+        self.assertEqual(optim_config["lr_scheduler"]["interval"], "epoch")
+
+
+class TestKFoldSplitting(unittest.TestCase):
+    """Test cases for k-fold splitting."""
+
+    def setUp(self):
+        """Set up test fixtures."""
+        self.temp_dir = tempfile.mkdtemp()
+
+        # Create mock data directory with subjects
+        self.data_dir = Path(self.temp_dir) / "data"
+        self.data_dir.mkdir()
+
+        # Create mock subjects with different ages for stratification
+        self.subject_ages = []
+        for i in range(20):  # 20 subjects
+            subject_dir = self.data_dir / f"subject_{i:03d}"
+            subject_dir.mkdir()
+
+            # Create mock NPY files
+            np.save(subject_dir / "T1.npy", np.random.rand(64, 64, 16).astype(np.float32))
+            np.save(subject_dir / "T2.npy", np.random.rand(64, 64, 16).astype(np.float32))
+
+            # Assign different ages for stratification
+            age = 50 + (i % 10) * 2  # Ages: 50, 52, 54, ..., 68
+            with open(subject_dir / "label.txt", "w") as f:
+                f.write(str(age))
+
+            self.subject_ages.append(age)
+
+    def tearDown(self):
+        """Clean up test fixtures."""
+        import shutil
+        shutil.rmtree(self.temp_dir)
+
+    def test_create_kfold_split(self):
+        """Test k-fold split creation."""
+        folds = create_kfold_split(str(self.data_dir), k_folds=3, random_seed=42)
+
+        self.assertEqual(len(folds), 3)
+
+        # Check that all subjects are accounted for
+        all_train_subjects = set()
+        all_val_subjects = set()
+
+        for fold in folds:
+            train_subjects = fold["train_subjects"]
+            val_subjects = fold["val_subjects"]
+
+            # No overlap between train and val
+            self.assertEqual(len(set(train_subjects) & set(val_subjects)), 0)
+
+            all_train_subjects.update(train_subjects)
+            all_val_subjects.update(val_subjects)
+
+        # All subjects should be used exactly once (each subject in exactly one fold)
+        total_subjects = len(self.subject_ages)
+        # Check that we have all unique subjects across train and validation sets
+        all_subjects = all_train_subjects | all_val_subjects  # Union of sets
+        self.assertEqual(len(all_subjects), total_subjects)
+
+    def test_kfold_balance(self):
+        """Test that k-fold splits are reasonably balanced."""
+        folds = create_kfold_split(str(self.data_dir), k_folds=3, random_seed=42)
+
+        fold_sizes = []
+        for fold in folds:
+            val_size = len(fold["val_subjects"])
+            fold_sizes.append(val_size)
+
+        # Check that fold sizes are reasonably balanced
+        min_size = min(fold_sizes)
+        max_size = max(fold_sizes)
+        avg_size = sum(fold_sizes) / len(fold_sizes)
+
+        # Allow some variation but not too much
+        self.assertLess(max_size - min_size, avg_size * 0.5)
+
+
+class TestTrainingIntegration(unittest.TestCase):
+    """Integration tests for training functionality."""
+
+    def setUp(self):
+        """Set up test fixtures."""
+        self.temp_dir = tempfile.mkdtemp()
+
+        # Create mock data directory
+        self.data_dir = Path(self.temp_dir) / "data"
+        self.data_dir.mkdir()
+
+        # Create a few mock subjects
+        for i in range(5):
+            subject_dir = self.data_dir / f"subject_{i:03d}"
+            subject_dir.mkdir()
+
+            np.save(subject_dir / "T1.npy", np.random.rand(64, 64, 16).astype(np.float32))
+            np.save(subject_dir / "T2.npy", np.random.rand(64, 64, 16).astype(np.float32))
+
+            age = 60 + i * 2
+            with open(subject_dir / "label.txt", "w") as f:
+                f.write(str(age))
+
+        # Create output directory
+        self.output_dir = Path(self.temp_dir) / "output"
+        self.output_dir.mkdir()
+
+    def tearDown(self):
+        """Clean up test fixtures."""
+        import shutil
+        shutil.rmtree(self.temp_dir)
+
+    @patch('lightning.Trainer')
+    def test_train_single_fold(self, mock_trainer_class):
+        """Test single fold training."""
+        # Create a mock trainer instance
         mock_trainer = MagicMock()
-        mock_trainer.callback_metrics = {"val/mae": torch.tensor(2.5)}
-        self.trainer.trainer = mock_trainer
-        
-        # Test on_train_start
-        self.trainer.on_train_start()
-        
-        # Test on_train_end
-        self.trainer.on_train_end()
-        
-        # Test on_validation_start
-        self.trainer.on_validation_start()
-        
-        # Test on_validation_end
-        self.trainer.on_validation_end()
-        
-        # These methods should not raise errors
-        # They mainly print information and log metrics
-    
-    def test_trainer_device_handling(self):
-        """Test trainer device handling."""
-        if torch.cuda.is_available():
-            # Move trainer to CUDA
-            self.trainer = self.trainer.cuda()
-            
-            # Check that model is on CUDA
-            self.assertEqual(next(self.trainer.model.parameters()).device.type, "cuda")
-            
-            # Move back to CPU
-            self.trainer = self.trainer.cpu()
-            
-            # Check that model is on CPU
-            self.assertEqual(next(self.trainer.model.parameters()).device.type, "cpu")
-    
-    def test_trainer_save_load(self):
-        """Test trainer save and load functionality."""
-        # Create temporary file
-        with tempfile.NamedTemporaryFile(suffix='.ckpt', delete=False) as f:
-            temp_file = f.name
-        
-        try:
-            # Save trainer state
-            torch.save(self.trainer.state_dict(), temp_file)
-            
-            # Check file exists
-            self.assertTrue(os.path.exists(temp_file))
-            
-            # Create new trainer
-            new_trainer = create_task3_trainer(
-                fold_index=self.fold_index,
-                config=self.config
-            )
-            
-            # Load state
-            new_trainer.load_state_dict(torch.load(temp_file))
-            
-            # Check that configurations match
-            self.assertEqual(new_trainer.fold_index, self.trainer.fold_index)
-            self.assertEqual(new_trainer.age_mean, self.trainer.age_mean)
-            self.assertEqual(new_trainer.age_std, self.trainer.age_std)
-            
-        finally:
-            # Clean up
-            if os.path.exists(temp_file):
-                os.unlink(temp_file)
+        mock_trainer_class.return_value = mock_trainer
+        mock_trainer.fit.return_value = None
+        mock_trainer.callback_metrics = {'val/mae': 2.5}
 
+        folds = create_kfold_split(str(self.data_dir), k_folds=5, random_seed=42)
 
-class TestTask3TrainerFactory(unittest.TestCase):
-    """Test Task 3 trainer factory functions."""
-    
-    def test_create_task3_trainer(self):
-        """Test trainer factory function."""
-        trainer = create_task3_trainer(fold_index=0)
-        
-        # Check trainer type
-        self.assertIsInstance(trainer, Task3Trainer)
-        
-        # Check default configuration
-        self.assertEqual(trainer.fold_index, 0)
-        self.assertIsNotNone(trainer.config)
-        self.assertIsNotNone(trainer.hyperparams)
-    
-    def test_create_task3_trainer_custom_config(self):
-        """Test trainer factory function with custom config."""
-        custom_config = {
-            "task_name": "Custom_Task",
-            "tta_enabled": False,
-            "age_mean": 50.0,
-            "age_std": 10.0
+        config = {
+            "patch_size": [256, 256, 32],
+            "target_spacing": [0.5078, 0.7917, 6.0],
+            "age_mean": 61.87,
+            "age_std": 15.09,
         }
-        
-        trainer = create_task3_trainer(
-            fold_index=1,
-            config=custom_config
+
+        fold_result = train_single_fold(
+            data_root=str(self.data_dir),
+            fold_idx=0,
+            fold_split=folds[0],
+            output_dir=str(self.output_dir),
+            config=config
         )
-        
-        # Check custom configuration
-        self.assertEqual(trainer.fold_index, 1)
-        self.assertEqual(trainer.config["task_name"], "Custom_Task")
-        self.assertFalse(trainer.config["tta_enabled"])
-        self.assertEqual(trainer.age_mean, 50.0)
-        self.assertEqual(trainer.age_std, 10.0)
-    
-    def test_create_task3_callbacks(self):
-        """Test callbacks factory function."""
-        callbacks = create_task3_callbacks()
-        
-        # Check callbacks
-        self.assertIsInstance(callbacks, list)
-        self.assertGreater(len(callbacks), 0)
-        
-        # Check callback types
-        from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor
-        
-        callback_types = [type(callback) for callback in callbacks]
-        self.assertIn(ModelCheckpoint, callback_types)
-        self.assertIn(EarlyStopping, callback_types)
-        self.assertIn(LearningRateMonitor, callback_types)
-    
-    def test_create_task3_logger(self):
-        """Test logger factory function."""
-        logger = create_task3_logger(fold_index=2)
-        
-        # Check logger type
-        from lightning.pytorch.loggers import TensorBoardLogger
-        self.assertIsInstance(logger, TensorBoardLogger)
-        
-        # Check logger name
-        expected_name = "task3_fold_3"
-        self.assertEqual(logger.name, expected_name)
 
+        # Check that result contains expected keys
+        required_keys = ["fold_idx", "best_val_mae", "best_val_rmse", "checkpoint_path"]
+        for key in required_keys:
+            self.assertIn(key, fold_result)
 
-class TestTask3TrainerIntegration(unittest.TestCase):
-    """Test Task 3 trainer integration."""
-    
-    def test_trainer_full_pipeline(self):
-        """Test full training pipeline setup."""
-        # Create trainer
-        trainer = create_task3_trainer(fold_index=0)
-        
-        # Create callbacks
-        callbacks = create_task3_callbacks()
-        
-        # Create logger
-        logger = create_task3_logger(fold_index=0)
-        
-        # Check that all components work together
-        self.assertIsInstance(trainer, Task3Trainer)
-        self.assertIsInstance(callbacks, list)
-        self.assertIsNotNone(logger)  # Simplified check - just ensure logger exists
-        
-        # Check that trainer can be configured
-        optimizers = trainer.configure_optimizers()
-        self.assertIn("optimizer", optimizers)
-        self.assertIn("lr_scheduler", optimizers)
-    
-    def test_trainer_hyperparameter_consistency(self):
-        """Test trainer hyperparameter consistency."""
-        trainer = create_task3_trainer(fold_index=0)
-        
-        # Get hyperparameters
-        hyperparams = get_task3_hyperparams()
-        
-        # Check that trainer uses correct hyperparameters
-        optimizer = trainer.configure_optimizers()["optimizer"]
-        expected_lr = hyperparams["TRAINING_HYPERPARAMS"]["learning_rate"]
-        expected_wd = hyperparams["TRAINING_HYPERPARAMS"]["weight_decay"]
-        
-        self.assertEqual(optimizer.param_groups[0]["lr"], expected_lr)
-        self.assertEqual(optimizer.param_groups[0]["weight_decay"], expected_wd)
-    
-    def test_trainer_config_override(self):
-        """Test trainer configuration override."""
-        # Create custom config
-        custom_config = {
-            "tta_enabled": False,
-            "age_normalization": False,
-            "checkpoint_dir": "/custom/checkpoints",
-            "early_stopping": False
+        self.assertEqual(fold_result["fold_idx"], 0)
+
+    @patch('task3.training.train_single_fold')
+    def test_train_kfold_cv(self, mock_train_single_fold):
+        """Test k-fold cross-validation training."""
+        # Mock single fold training
+        mock_train_single_fold.return_value = {
+            "fold_idx": 0,
+            "best_val_mae": 2.5,
+            "best_val_rmse": 3.1,
+            "checkpoint_path": "/path/to/checkpoint.ckpt"
         }
-        
-        # Create trainer with custom config
-        trainer = create_task3_trainer(
-            fold_index=0,
-            config=custom_config
+
+        cv_results = train_kfold_cv(
+            data_root=str(self.data_dir),
+            output_dir=str(self.output_dir),
+            k_folds=3,  # Smaller number for faster testing
+            random_seed=42
         )
-        
-        # Check that custom config is applied
-        self.assertFalse(trainer.config["tta_enabled"])
-        self.assertFalse(trainer.age_normalization)
-        self.assertEqual(trainer.config["checkpoint_dir"], "/custom/checkpoints")
-        self.assertFalse(trainer.config["early_stopping"])
-        
-        # Check that TTA is disabled
-        self.assertFalse(trainer.tta_manager.tta_enabled)
+
+        # Check that results contain expected keys
+        required_keys = ["fold_results", "mean_mae", "std_mae", "mean_rmse", "std_rmse", "k_folds"]
+        for key in required_keys:
+            self.assertIn(key, cv_results)
+
+        self.assertEqual(cv_results["k_folds"], 3)
+        self.assertEqual(len(cv_results["fold_results"]), 3)
+
+        # Check that results file was created
+        results_file = self.output_dir / "cv_results.json"
+        self.assertTrue(results_file.exists())
 
 
-if __name__ == "__main__":
-    # Run tests
-    unittest.main(verbosity=2)
+class TestTrainingEdgeCases(unittest.TestCase):
+    """Test edge cases and error conditions."""
+
+    def test_empty_data_directory(self):
+        """Test handling of empty data directory."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            empty_dir = Path(temp_dir) / "empty"
+            empty_dir.mkdir()
+
+            with self.assertRaises(ValueError):
+                create_kfold_split(str(empty_dir), k_folds=5)
+
+    def test_insufficient_subjects(self):
+        """Test handling when there are fewer subjects than folds."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            data_dir = Path(temp_dir) / "data"
+            data_dir.mkdir()
+
+            # Create only 2 subjects
+            for i in range(2):
+                subject_dir = data_dir / f"subject_{i:03d}"
+                subject_dir.mkdir()
+
+                np.save(subject_dir / "T1.npy", np.random.rand(64, 64, 16).astype(np.float32))
+                np.save(subject_dir / "T2.npy", np.random.rand(64, 64, 16).astype(np.float32))
+
+                with open(subject_dir / "label.txt", "w") as f:
+                    f.write("65.5")
+
+            # This should work but reduce folds to match available subjects
+            folds = create_kfold_split(str(data_dir), k_folds=5, random_seed=42)
+            self.assertEqual(len(folds), 2)  # Should reduce to number of subjects
+
+    def test_module_with_custom_config(self):
+        """Test lightning module with custom configuration."""
+        custom_config = {
+            "patch_size": [128, 128, 16],
+            "target_spacing": [0.5, 0.5, 6.0],
+            "age_mean": 60.0,
+            "age_std": 10.0,
+            "learning_rate": 1e-3,
+        }
+
+        module = Task3LightningModule(custom_config)
+
+        self.assertEqual(module.config["patch_size"], [128, 128, 16])
+        self.assertEqual(module.age_mean, 60.0)
+        self.assertEqual(module.age_std, 10.0)
+
+
+class TestTrainingUtilities(unittest.TestCase):
+    """Test training utility functions."""
+
+    def test_setup_experiment_dir(self):
+        """Test experiment directory setup."""
+        from task3.training import setup_experiment_dir
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            exp_dir = setup_experiment_dir("test_experiment", temp_dir)
+
+            self.assertTrue(exp_dir.exists())
+            self.assertTrue(exp_dir.is_dir())
+            self.assertIn("test_experiment", str(exp_dir))
+
+    def test_save_training_config(self):
+        """Test training configuration saving."""
+        from task3.training import save_training_config
+
+        config = {"learning_rate": 1e-4, "batch_size": 2}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir) / "output"
+            output_dir.mkdir()
+
+            save_training_config(config, output_dir)
+
+            config_file = output_dir / "config.json"
+            self.assertTrue(config_file.exists())
+
+            # Check content
+            import json
+            with open(config_file, 'r') as f:
+                saved_config = json.load(f)
+
+            self.assertEqual(saved_config["learning_rate"], 1e-4)
+            self.assertEqual(saved_config["batch_size"], 2)
+
+
+if __name__ == '__main__':
+    unittest.main()
