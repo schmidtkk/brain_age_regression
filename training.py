@@ -21,7 +21,7 @@ import json
 import logging
 
 from task3_config import get_task3_config, get_training_hyperparams, normalize_age
-from preprocessing import Task3Dataset, create_data_loader
+from preprocessing import Task3Dataset, create_data_loader, create_data_loader_with_pipeline
 from model import create_task3_fusion_model, create_model_with_pretrained_weights
 
 # Setup logging
@@ -189,6 +189,12 @@ class CheckpointMetricsCallback(Callback):
         current_epoch = trainer.current_epoch
         current_mae = trainer.callback_metrics.get('val/mae', float('inf'))
 
+        # Get all current metrics
+        train_loss = trainer.callback_metrics.get('train/loss', float('inf'))
+        train_mae = trainer.callback_metrics.get('train/mae', float('inf'))
+        val_loss = trainer.callback_metrics.get('val/loss', float('inf'))
+        val_rmse = trainer.callback_metrics.get('val/rmse', float('inf'))
+
         # Check if this is the best MAE so far
         if current_mae < self.best_mae:
             self.best_mae = current_mae
@@ -202,50 +208,39 @@ class CheckpointMetricsCallback(Callback):
             best_path = best_dir / "best.ckpt"
             trainer.save_checkpoint(best_path)
 
+            # Create best epoch summary file (as requested in requirements)
+            best_summary_file = self.checkpoints_dir / f"epoch{current_epoch:03d}_mae={current_mae:.3f}.txt"
+            
+            # Remove any previous best epoch summary files
+            import glob
+            old_summaries = glob.glob(str(self.checkpoints_dir / "epoch*_mae=*.txt"))
+            for old_file in old_summaries:
+                try:
+                    os.remove(old_file)
+                except OSError:
+                    pass
+            
+            # Write new best epoch summary
+            with open(best_summary_file, 'w') as f:
+                f.write(f"Best Epoch Summary\n")
+                f.write(f"==================\n")
+                f.write(f"Epoch: {current_epoch}\n")
+                f.write(f"Train Loss: {train_loss:.4f}\n")
+                f.write(f"Train MAE: {train_mae:.4f}\n")
+                f.write(f"Val Loss: {val_loss:.4f}\n")
+                f.write(f"Val MAE: {current_mae:.4f}\n")
+                f.write(f"Val RMSE: {val_rmse:.4f}\n")
+                f.write(f"Best MAE: {self.best_mae:.4f}\n")
+                f.write(f"Checkpoint: best/best.ckpt\n")
+
             logger.info(f"New best MAE: {current_mae:.4f} (Epoch {current_epoch})")
             logger.info(f"Best checkpoint saved to: best/best.ckpt")
-
-        # Create epoch metrics file for every epoch
-        epoch_metrics_filename = f"epoch{current_epoch:03d}_mae={current_mae:.4f}.txt"
-        epoch_metrics_path = self.checkpoints_dir / epoch_metrics_filename
-
-        epoch_metrics_content = f"Epoch {current_epoch} Metrics\n"
-        epoch_metrics_content += "=" * 50 + "\n"
-        epoch_metrics_content += f"Epoch: {current_epoch}\n"
-        epoch_metrics_content += f"MAE: {current_mae:.4f}\n"
-        epoch_metrics_content += f"RMSE: {trainer.callback_metrics.get('val/rmse', 'N/A')}\n"
-        epoch_metrics_content += f"Timestamp: {trainer.current_epoch}\n"
-        epoch_metrics_content += "=" * 50 + "\n"
-
-        with open(epoch_metrics_path, 'w') as f:
-            f.write(epoch_metrics_content)
-
-        logger.info(f"Epoch metrics saved to: {epoch_metrics_filename}")
-
-        # Clean up old metrics files (keep only the best one)
-        self._cleanup_old_metrics()
+            logger.info(f"Best epoch summary: {best_summary_file.name}")
 
     def _cleanup_old_metrics(self):
         """Remove old metrics files, keep only the current best."""
-        import glob
-
-        # Get all metrics files
-        metrics_pattern = str(self.checkpoints_dir / "mae=*.txt")
-        metrics_files = glob.glob(metrics_pattern)
-
-        if len(metrics_files) <= 1:  # Keep at least the current best
-            return
-
-        # Sort by modification time (newest first)
-        metrics_files.sort(key=lambda x: os.path.getmtime(x), reverse=True)
-
-        # Remove all except the newest (current best)
-        for old_metrics in metrics_files[1:]:
-            try:
-                os.remove(old_metrics)
-                logger.info(f"Removed old metrics: {os.path.basename(old_metrics)}")
-            except OSError:
-                pass
+        # This method is no longer needed as we only keep the best epoch summary
+        pass
 
 
 class SampleVisualizationCallback(Callback):
@@ -1269,7 +1264,8 @@ class Task3LightningModule(L.LightningModule):
 def create_kfold_split(
     data_root: str,
     k_folds: int = 5,
-    random_seed: int = 42
+    random_seed: int = 42,
+    subjects: List[Dict] = None
 ) -> List[Dict[str, List[str]]]:
     """
     Create k-fold splits for cross-validation.
@@ -1278,35 +1274,45 @@ def create_kfold_split(
         data_root: Path to data directory
         k_folds: Number of folds
         random_seed: Random seed for reproducibility
+        subjects: Optional pre-discovered subjects list
 
     Returns:
         List of dictionaries with train/val subject IDs for each fold
     """
-    # Discover all subjects
-    from preprocessing import discover_subjects
-    subjects = discover_subjects(data_root)
+    # Use provided subjects or discover them
+    if subjects is None:
+        from preprocessing import discover_subjects
+        subjects = discover_subjects(data_root)
 
     # Extract subject IDs and ages
     subject_ids = []
     ages = []
 
     for subject in subjects:
-        # Load age from label file
-        label_path = subject["label_path"]
-        
-        # Validate label file exists
-        if not os.path.exists(label_path):
-            logger.warning(f"Skipping subject {subject['subject_id']}: label file not found")
-            continue
-            
-        with open(label_path, 'r') as f:
-            content = f.read().strip()
-            if not content:  # Empty file
-                logger.warning(f"Skipping subject {subject['subject_id']}: empty label file")
-                continue
-            age = float(content)
+        # Handle different subject formats (Yucca vs MONAI)
+        if "age" in subject:
+            # MONAI format - age is already available
+            age = subject["age"]
+            subject_id = subject["subject_id"]
             ages.append(age)
-            subject_ids.append(subject["subject_id"])
+            subject_ids.append(subject_id)
+        else:
+            # Yucca format - load age from label file
+            label_path = subject["label_path"]
+            
+            # Validate label file exists
+            if not os.path.exists(label_path):
+                logger.warning(f"Skipping subject {subject['subject_id']}: label file not found")
+                continue
+                
+            with open(label_path, 'r') as f:
+                content = f.read().strip()
+                if not content:  # Empty file
+                    logger.warning(f"Skipping subject {subject['subject_id']}: empty label file")
+                    continue
+                age = float(content)
+                ages.append(age)
+                subject_ids.append(subject["subject_id"])
 
     # Handle special cases
     if k_folds == 1:
@@ -1346,6 +1352,7 @@ def train_single_fold(
     config: Optional[Dict[str, Any]] = None,
     use_pretrained: bool = True,
     additional_callbacks: Optional[List[Callback]] = None,
+    data_pipeline: str = "yucca",
     **kwargs
 ) -> Dict[str, float]:
     """
@@ -1375,24 +1382,26 @@ def train_single_fold(
     # Create data loaders with proper subject filtering and batch size from config
     batch_size = config.get('batch_size', 1) if config else 1
 
-    train_loader = create_data_loader(
+    train_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
         num_workers=config.get('num_workers', 4) if config else 4,
         split="train",
         shuffle=True,
         config=config,
-        subject_filter=train_subjects  # Filter by fold subjects
+        subject_filter=train_subjects,  # Filter by fold subjects
+        pipeline=data_pipeline
     )
 
-    val_loader = create_data_loader(
+    val_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
         num_workers=config.get('num_workers', 4) if config else 4,
         split="val",
         shuffle=False,
         config=config,
-        subject_filter=val_subjects  # Filter by fold subjects
+        subject_filter=val_subjects,  # Filter by fold subjects
+        pipeline=data_pipeline
     )
 
     # Create model

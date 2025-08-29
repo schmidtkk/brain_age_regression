@@ -65,11 +65,13 @@ def discover_cases(
         if not sub_dir.is_dir():
             continue
 
-        label_file = labels_root / sub_dir.name / label_filename
-        age = _read_age_from_label(label_file) if label_file.exists() else None
-
         for ses_dir in sub_dir.glob(session_glob):
             record = {"case_id": sub_dir.name, "session": ses_dir.name}
+            
+            # Look for label file in the corresponding session directory in labels_root
+            label_file = labels_root / sub_dir.name / ses_dir.name / label_filename
+            age = _read_age_from_label(label_file) if label_file.exists() else None
+            
             for modality in modalities:
                 modality_file = ses_dir / f"{modality}.nii.gz"
                 if modality_file.exists():
@@ -79,6 +81,11 @@ def discover_cases(
             else:
                 if age is not None:
                     record["age"] = age
+                elif allow_missing_label:
+                    # Add default age for missing labels when allowed
+                    record["age"] = 50.0  # Default age for pipeline testing
+                else:
+                    continue  # Skip records without age when not allowed
                 items.append(record)
 
     if not items:

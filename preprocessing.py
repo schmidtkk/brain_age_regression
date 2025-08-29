@@ -1482,20 +1482,31 @@ def create_monai_data_loader(
     logger.info(f"Creating MONAI data loader for {split} split")
     
     # Discover cases using MONAI format
+    # Auto-detect labels directory as sibling to preprocessed data
+    data_path = Path(data_root)
+    labels_path = data_path.parent / "labels"
+    if not labels_path.exists():
+        labels_path = None
+    
     all_cases = discover_cases(
         root_preprocessed=data_root,
         modalities=("t1", "t2"),
-        allow_missing_label=False
+        allow_missing_label=False,
+        root_labels=labels_path
     )
     
     # Filter by subject_filter if provided
     if subject_filter:
         filtered_cases = []
         for case in all_cases:
-            if case["case_id"] in subject_filter:
+            if case["case_id"] in subject_filter and "age" in case:
                 filtered_cases.append(case)
         all_cases = filtered_cases
-        logger.info(f"Filtered to {len(all_cases)} subjects based on subject_filter")
+        logger.info(f"Filtered to {len(all_cases)} subjects based on subject_filter (with ages)")
+    else:
+        # Ensure all cases have age even when no filtering
+        all_cases = [case for case in all_cases if "age" in case]
+        logger.info(f"Using {len(all_cases)} subjects (all with ages)")
     
     if not all_cases:
         raise ValueError(f"No cases found in {data_root}")

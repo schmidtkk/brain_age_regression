@@ -1,80 +1,89 @@
 """
-Task 3 Configuration - Compact and Minimal
+Task 3 Configuration - Consolidated and Clean
 
-Consolidated configuration for Task 3 (Brain Age Regression) with T1/T2 modalities.
-All parameters are hard-coded for reproducibility and simplicity.
+Unified configuration for Task 3 (Brain Age Regression) with T1/T2 modalities.
+Removes redundancy and provides clear separation of concerns.
 """
 
 from typing import Dict, Any, List, Tuple
 import os
 
-# Task 3 Configuration
-
-# raw niigz location: /data/weidong/fomo_finetune/fomo-task3
-# preprocessed npy location: /data/weidong/fomo-finetune/Task003_FOMO3_fusion
+# Task 3 Configuration - Single source of truth
 
 TASK3_CONFIG: Dict[str, Any] = {
-    # Basic Task Information
+    # =============================================================================
+    # TASK DEFINITION
+    # =============================================================================
     "task_name": "Task003_FOMO3",
     "task_type": "regression",
     "task_description": "Brain Age Regression using T1 and T2 MRI modalities",
-
-    # Modality Configuration
+    
+    # =============================================================================
+    # DATA CONFIGURATION
+    # =============================================================================
+    # Data Paths
+    "raw_data_dir": "/data/weidong/fomo_finetune/fomo-task3",
+    "preprocessed_data_dir": "/data/weidong/fomo-finetune/Task003_FOMO3_fusion",
+    
+    # Modality Settings
     "modalities": ("T1", "T2"),
     "num_modalities": 2,
-    "modality_order": ["T1", "T2"],
-    "use_single_modality": True,  # Set to True to use T2 only
-    "single_modality": "T2",       # Which modality to use when single_modality is True
-
-    # Yucca Pipeline Configuration for Training/Inference
-    "use_yucca_pipeline": True,     # Use Yucca preprocessing pipeline
-    "yucca_input_format": "npy",    # Training uses npy format
-    "yucca_inference_format": "nii.gz",  # Inference uses nii.gz format
-
-    # Data Directories (IMPORTANT - DO NOT MIX THESE!)
-    "raw_data_dir": "/data/weidong/fomo_finetune/fomo-task3",        # Raw nii.gz files for inference
-    "preprocessed_data_dir": "/data/weidong/fomo-finetune/Task003_FOMO3_fusion",  # Pre-processed npy files for training
-
-    # Data Pipeline Selection (NEW)
-    "data_pipeline": "yucca",  # "yucca" or "monai" - Controls which preprocessing pipeline to use
+    "use_single_modality": False,  # Set to True to use single modality
+    "single_modality": "T2",       # Which modality when single_modality=True
     
-    # Preprocessing Backend Configuration
-    "use_monai_preprocessing": False,  # Set to True to use MONAI instead of Yucca
-    "monai_available": False,  # Will be set to True if MONAI imports successfully
+    # Data Pipeline
+    "data_pipeline": "yucca",  # "yucca" or "monai"
+    "yucca_input_format": "npy",
+    "yucca_inference_format": "nii.gz",
     
-    # MONAI is REQUIRED: pip install monai[all] nibabel
-    # MONAI offers more advanced augmentations
-    "monai_target_spacing": [0.5078, 0.7917, 6.0000],  # Same as Yucca for consistency
-    "monai_patch_size": [256, 256, 32],
-
-    # Model Architecture
-    "model_architecture": "unet_xl",
-    "fusion_type": "attention",
-    "encoder_architecture": "unet_xl",
-
     # Data Processing
     "crop_to_nonzero": True,
-    "norm_op": "volume_wise_znorm",
-
-    # Output Configuration
-    "num_classes": 1,
-    "output_type": "regression",
-    "label_extension": ".txt",
-    "labels": {"regression": "Age"},
-
-    # Spatial Configuration
+    "normalize_intensities": True,
+    "intensity_clip_range": [0.5, 99.5],
     "target_spacing": [0.5078, 0.7917, 6.0000],
     "patch_size": [256, 256, 32],
-
-    # Training Configuration
-    "batch_size": 1,  # Set to 1 as requested
+    
+    # =============================================================================
+    # MODEL ARCHITECTURE
+    # =============================================================================
+    "model_architecture": "unet_xl",
+    "fusion_type": "attention",
+    
+    # UNet-XL Settings
+    "starting_filters": 64,
+    "max_filters": 512,
+    "depth": 5,
+    "conv_kernel_size": 3,
+    "pool_kernel_size": 2,
+    "dropout_rate": 0.1,
+    
+    # Attention Fusion
+    "attention_heads": 8,
+    "attention_dropout": 0.1,
+    "fusion_channels": 256,
+    "attention_type": "hybrid",
+    "use_gamma": True,
+    "use_null_token": False,
+    
+    # Regression Head
+    "regression_hidden_layers": [512, 256, 128],
+    "regression_dropout_rate": 0.2,
+    
+    # =============================================================================
+    # TRAINING CONFIGURATION
+    # =============================================================================
+    # Basic Training
+    "epochs": 10,  # Increased for real testing
+    "batch_size": 1,
     "num_workers": 4,
-    "epochs": 5,
-    "learning_rate": 1e-4,
-    "base_lr": 1e-4,         # Head/other layers LR
-    "encoder_lr": 1e-5,      # Encoder LR
+    "pin_memory": True,
+    
+    # Learning Rates
+    "learning_rate": 1e-4,    # Main learning rate
+    "base_lr": 1e-4,          # Head/other layers LR
+    "encoder_lr": 1e-5,       # Encoder LR (lower for pretrained)
     "weight_decay": 1e-5,
-
+    
     # Learning Rate Scheduler
     "lr_scheduler": "warmup_cosine_linear",
     "lr_warmup_epochs": 5,
@@ -83,34 +92,36 @@ TASK3_CONFIG: Dict[str, Any] = {
     "final_min_lr": 1e-7,
     "cosine_epochs": 70,
     "linear_epochs": 25,
-
-    # Epoch-based Training
-    "log_every_n_epochs": 1,  # Log every epoch
-    "val_every_n_epochs": 1,  # Validate every epoch
-    "plot_every_n_epochs": 1,  # Plot every epoch
-    "max_steps": 10000,
-
-    # Loss and Metrics
+    
+    # Optimization
+    "optimizer": "adamw",
+    "adam_beta1": 0.9,
+    "adam_beta2": 0.999,
+    "adam_epsilon": 1e-8,
+    "gradient_clip_val": 1.0,
+    "gradient_clip_algo": "norm",
+    
+    # =============================================================================
+    # VALIDATION & CROSS-VALIDATION
+    # =============================================================================
+    "k_folds": 5,
+    "validation_split": 0.2,
+    "stratified_splitting": True,
+    
+    # =============================================================================
+    # LOSS & METRICS
+    # =============================================================================
     "loss_type": "mae",
     "metrics": ["mae", "mse", "correlation", "r2"],
-
+    
     # Age Normalization
     "age_normalization": True,
     "age_mean": 61.87,
     "age_std": 15.09,
-
-    # Validation
-    "validation_split": 0.2,
-    "k_folds": 5,
-    "stratified_splitting": True,
-
-    # Test-Time Augmentation
-    "tta_enabled": True,
-    "tta_views": 4,
-    "tta_offsets": 2,
-    "tta_offset_frac": 0.2,
-
-    # Pretrained Weights
+    
+    # =============================================================================
+    # PRETRAINED WEIGHTS
+    # =============================================================================
     "use_pretrained_weights": True,
     "pretrained_ckpt_paths": {
         "t1": os.environ.get("T1_CKPT_PATH", "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt"),
@@ -118,127 +129,43 @@ TASK3_CONFIG: Dict[str, Any] = {
     },
     "pretrained_weight_strict": False,
     "pretrained_weight_verbose": True,
-
-    # Early Stopping
-    "early_stopping": False,  # Enable early stopping for better training efficiency
+    
+    # =============================================================================
+    # TRAINING BEHAVIOR
+    # =============================================================================
+    # Early Stopping (disabled by default)
+    "early_stopping": False,
     "early_stopping_patience": 15,
     "early_stopping_monitor": "val/mae",
     "early_stopping_mode": "min",
-
-    # Hardware
+    
+    # Logging & Monitoring
+    "log_every_n_epochs": 1,
+    "val_every_n_epochs": 1,
+    "plot_every_n_epochs": 1,
+    
+    # =============================================================================
+    # TEST-TIME AUGMENTATION
+    # =============================================================================
+    "tta_enabled": True,
+    "tta_views": 4,
+    "tta_offsets": 2,
+    "tta_offset_frac": 0.2,
+    
+    # =============================================================================
+    # HARDWARE CONFIGURATION
+    # =============================================================================
     "precision": "bf16-mixed",
     "num_devices": 1,
-    "devices": [0],  # Use GPU 0
-    "gradient_clip_val": 1.0,
-    "gradient_clip_algo": "norm",
-}
-
-# Model Architecture Hyperparameters
-
-MODEL_HYPERPARAMS = {
-    # UNet-XL Architecture
-    "unet_xl": {
-        "starting_filters": 64,
-        "max_filters": 512,
-        "depth": 5,
-        "conv_kernel_size": 3,
-        "pool_kernel_size": 2,
-        "dropout_rate": 0.1,
-        "batch_norm": True,
-        "group_norm": False,
-    },
-
-    # Attention Fusion
-    "attention_fusion": {
-        "attention_heads": 8,
-        "attention_dropout": 0.1,
-        "fusion_channels": 256,
-        "use_gamma": True,
-        "use_null_token": False,
-        "attention_type": "hybrid",
-    },
-
-    # Regression Head
-    "regression_head": {
-        "hidden_layers": [512, 256, 128],
-        "dropout_rate": 0.2,
-        "activation": "relu",
-        "output_activation": None,
-    }
-}
-
-# Training Hyperparameters
-
-TRAINING_HYPERPARAMS = {
-    # Basic Training
-    "epochs": 5,
-    "batch_size": 1,
-    "num_workers": 4,
-    "pin_memory": True,
-    "persistent_workers": True,
-
-    # Learning Rate Schedule
-    "learning_rate": 1e-4,  # Legacy parameter, kept for backward compatibility
-    "base_lr": 1e-4,        # Learning rate for head and other layers
-    "encoder_lr": 1e-5,     # Learning rate for encoder layers
-    "weight_decay": 1e-5,
-    "lr_scheduler": "warmup_cosine_linear",  # Updated default scheduler
-    "lr_warmup_epochs": 5,
-    "lr_warmup_factor": 0.1,
-    "min_lr": 1e-6,
-    "final_min_lr": 1e-7,   # Final learning rate for linear decay phase
-    "cosine_epochs": 70,     # Number of epochs for cosine annealing
-    "linear_epochs": 25,     # Number of epochs for linear decay
-
-    # Epoch-based Training
-    "log_every_n_epochs": 1,  # Log every epoch
-    "val_every_n_epochs": 1,  # Validate every epoch
-    "plot_every_n_epochs": 1,  # Plot every epoch
-    "max_steps": 10000,
-}
-
-# Optimization Hyperparameters
-
-OPTIMIZATION_HYPERPARAMS = {
-    "optimizer": "adamw",
-    "adam_beta1": 0.9,
-    "adam_beta2": 0.999,
-    "adam_epsilon": 1e-8,
-    "gradient_clip_val": 1.0,
-    "gradient_clip_algo": "norm",
-    "accumulate_grad_batches": 1,
-    "precision": "bf16-mixed",
-    "amp_backend": "native",
-}
-
-# Add optimization parameters to TRAINING_HYPERPARAMS
-TRAINING_HYPERPARAMS.update(OPTIMIZATION_HYPERPARAMS)
-
-# =============================================================================
-# DATA PROCESSING HYPERPARAMETERS
-# =============================================================================
-
-DATA_PROCESSING_HYPERPARAMS = {
-    # Preprocessing
-    "crop_to_nonzero": True,
-    "normalize_intensities": True,
-    "intensity_clip_range": [0.5, 99.5],  # Percentiles
-
-    # Augmentation (when enabled)
-    "augmentation": {
-        "rotation_range": [-10, 10],
-        "scale_range": [0.9, 1.1],
-        "flip_probability": 0.5,
-        "elastic_deformation": False,
-    },
-
-    # Patch Extraction
-    "patch_overlap": 0.5,
-    "min_patch_coverage": 0.1,
-
-    # Caching
-    "cache_dataset": True,
-    "cache_dir": "./cache",
+    "devices": [0],
+    "accelerator": "gpu",
+    
+    # =============================================================================
+    # OUTPUT CONFIGURATION
+    # =============================================================================
+    "num_classes": 1,
+    "output_type": "regression",
+    "label_extension": ".txt",
 }
 
 # =============================================================================
@@ -322,21 +249,87 @@ def get_task3_config() -> Dict[str, Any]:
         raise ValueError(f"Task 3 configuration validation failed: {errors}")
     return TASK3_CONFIG
 
+# =============================================================================
+# CONVENIENCE FUNCTIONS (Backward Compatibility)
+# =============================================================================
+
 def get_model_hyperparams() -> Dict[str, Any]:
-    """Get model architecture hyperparameters."""
-    return MODEL_HYPERPARAMS
+    """Get model architecture hyperparameters from main config."""
+    config = get_task3_config()
+    return {
+        "unet_xl": {
+            "starting_filters": config["starting_filters"],
+            "max_filters": config["max_filters"],
+            "depth": config["depth"],
+            "conv_kernel_size": config["conv_kernel_size"],
+            "pool_kernel_size": config["pool_kernel_size"],
+            "dropout_rate": config["dropout_rate"],
+            "batch_norm": True,
+            "group_norm": False,
+        },
+        "attention_fusion": {
+            "attention_heads": config["attention_heads"],
+            "attention_dropout": config["attention_dropout"],
+            "fusion_channels": config["fusion_channels"],
+            "attention_type": config["attention_type"],
+            "use_gamma": config["use_gamma"],
+            "use_null_token": config["use_null_token"],
+        },
+        "regression_head": {
+            "hidden_layers": config["regression_hidden_layers"],
+            "dropout_rate": config["regression_dropout_rate"],
+            "activation": "relu",
+            "output_activation": None,
+        }
+    }
 
 def get_training_hyperparams() -> Dict[str, Any]:
-    """Get training hyperparameters."""
-    return TRAINING_HYPERPARAMS
+    """Get training hyperparameters from main config."""
+    config = get_task3_config()
+    return {
+        "epochs": config["epochs"],
+        "batch_size": config["batch_size"],
+        "num_workers": config["num_workers"],
+        "pin_memory": config["pin_memory"],
+        "learning_rate": config["learning_rate"],
+        "base_lr": config["base_lr"],
+        "encoder_lr": config["encoder_lr"],
+        "weight_decay": config["weight_decay"],
+        "lr_scheduler": config["lr_scheduler"],
+        "optimizer": config["optimizer"],
+        "adam_beta1": config["adam_beta1"],
+        "adam_beta2": config["adam_beta2"],
+        "adam_epsilon": config["adam_epsilon"],
+        "min_lr": config["min_lr"],
+        "final_min_lr": config["final_min_lr"],
+        "gradient_clip_val": config["gradient_clip_val"],
+        "log_every_n_epochs": config["log_every_n_epochs"],
+        "val_every_n_epochs": config["val_every_n_epochs"],
+    }
 
 def get_optimization_hyperparams() -> Dict[str, Any]:
-    """Get optimization hyperparameters."""
-    return OPTIMIZATION_HYPERPARAMS
+    """Get optimization hyperparameters from main config."""
+    config = get_task3_config()
+    return {
+        "optimizer": config["optimizer"],
+        "adam_beta1": config["adam_beta1"],
+        "adam_beta2": config["adam_beta2"],
+        "adam_epsilon": config["adam_epsilon"],
+        "gradient_clip_val": config["gradient_clip_val"],
+        "gradient_clip_algo": config["gradient_clip_algo"],
+        "precision": config["precision"],
+    }
 
 def get_data_processing_hyperparams() -> Dict[str, Any]:
-    """Get data processing hyperparameters."""
-    return DATA_PROCESSING_HYPERPARAMS
+    """Get data processing hyperparameters from main config."""
+    config = get_task3_config()
+    return {
+        "crop_to_nonzero": config["crop_to_nonzero"],
+        "normalize_intensities": config["normalize_intensities"],
+        "intensity_clip_range": config["intensity_clip_range"],
+        "target_spacing": config["target_spacing"],
+        "patch_size": config["patch_size"],
+    }
 
 # =============================================================================
 # CONFIGURATION UTILITIES
