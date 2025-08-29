@@ -53,7 +53,7 @@ from yucca.modules.data.augmentation.transforms.formatting import NumpyToTorch
 config = get_task3_config()
 config["monai_available"] = MONAI_AVAILABLE
 
-# Exact configuration from old pipeline
+# Exact configuration from old pipeline (RESTORED TO MATCH fomo3_fusion.py)
 OLD_TASK3_CONFIG = {
     "task_name": "Task003_FOMO3",
     "crop_to_nonzero": True,
@@ -66,7 +66,7 @@ OLD_TASK3_CONFIG = {
     "label_extension": ".txt",
     "labels": {"regression": "Age"},
     "target_spacing": [0.5078, 0.7917, 6.0000],
-    "target_size": [256, 256, 32],
+    "target_size": [256, 256, 32],  # CRITICAL: This must be used in Yucca call!
     "patch_size": [256, 256, 32],
 }
 
@@ -266,23 +266,21 @@ class Task3Dataset(Dataset):
         """Get a sample using Yucca augmentation pipeline (EXACT same as dataset_fusion.py)."""
         sample = self.samples[idx]
 
-        # For NIfTI files, use the same approach as original fomo3_fusion.py
+        # For NIfTI files, use the EXACT same approach as original fomo3_fusion.py
         if sample["format"] == "nii.gz":
             # Load nibabel images directly
             t1_img = nib.load(sample["t1_path"])
             t2_img = nib.load(sample["t2_path"])
 
-            # Process BOTH modalities together (same as original pipeline)
+            # Use EXACT same preprocessing as original fomo3_fusion.py
             from yucca.functional.preprocessing import preprocess_case_for_training_without_label
 
             preprocessed_images, _ = preprocess_case_for_training_without_label(
-                images=[t1_img, t2_img],  # Process both together
+                images=[t1_img, t2_img],  # Process both together for spatial alignment
                 normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
-                allow_missing_modalities=False,
                 crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-                target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
-                target_size=None,  # Natural shapes
-                keep_aspect_ratio_when_using_target_size=True,
+                target_spacing=OLD_TASK3_CONFIG["target_spacing"],
+                target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use target_size like original!
             )
 
             # Extract individual modalities
@@ -319,19 +317,15 @@ class Task3Dataset(Dataset):
             "label": np.array([label], dtype=np.float32),  # Label as array for Yucca compatibility
         }
 
-        # For NPY files (already processed), skip CropPad to preserve original shape
-        # Only apply CropPad to NIfTI files that need preprocessing
+        # STAGE 2: Apply augmentation presets based on split
         metadata = {"foreground_locations": []}
-
-        # Skip CropPad for regression tasks with NPY files - they are already processed
-        # if data_dict["image"].shape[1:] != tuple(self.patch_size):
-        #     data_dict = self.croppad(data_dict, metadata)
-
-        # Apply additional transforms if specified (but skip spatial ones for regression)
-        if self.transform is not None:
-            # For regression, we typically don't want spatial transforms on the label
-            # Let's create a modified transform that only applies to the image
-            pass
+        
+        if self.split == "train":
+            # Training: Apply 'basic' preset with augmentation for diversity
+            data_dict = self._apply_stage2_basic_preset(data_dict, metadata)
+        else:
+            # Validation/Inference: Apply 'none' preset (deterministic, no augmentation)  
+            data_dict = self._apply_stage2_none_preset(data_dict, metadata)
 
         # Convert to torch tensors manually for regression
         import torch
@@ -407,19 +401,16 @@ class Task3Dataset(Dataset):
         return normalized_age
 
     def _preprocess_volume_yucca_only(self, volume, format_type: str) -> np.ndarray:
-        """Apply Yucca preprocessing for crop+normalization ONLY (no resize)."""
+        """Apply Yucca preprocessing EXACTLY like original fomo3_fusion.py."""
         if format_type == "nii.gz":
             # Volume is already a nibabel image, use it directly
-
-            # Apply the same preprocessing as inference
+            # Use EXACT same parameters as original fomo3_fusion.py
             preprocessed_images, _ = preprocess_case_for_training_without_label(
                 images=[volume],  # Use the nibabel image directly
                 normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
-                allow_missing_modalities=False,
                 crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-                target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
-                target_size=None,  # This produces the correct natural shapes
-                keep_aspect_ratio_when_using_target_size=True,
+                target_spacing=OLD_TASK3_CONFIG["target_spacing"],
+                target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use target_size from original!
             )
 
             # Normalize return type
@@ -431,72 +422,36 @@ class Task3Dataset(Dataset):
             result = preprocessed_images[0]
             return result
         elif format_type == "npy":
-            # NPY files are already preprocessed, return as-is
+            # NPY files are already preprocessed with original pipeline, return as-is
             return volume
         else:
             raise ValueError(f"Unsupported format: {format_type}")
 
-    def _apply_stage2_preprocessing(self, volume: np.ndarray) -> np.ndarray:
-        """Apply Stage-2 preprocessing (crop/pad to target size)."""
-        return self._resize_volume(volume, self.patch_size)
+    def _apply_stage2_basic_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
+        """
+        Apply Stage 2 'basic' preset: augmentation for training diversity.
+        
+        For brain age regression, we apply light augmentation that preserves anatomical structure.
+        """
+        # Note: Since .npy files are already at target size from Stage 1, 
+        # and .nii.gz files are processed through Stage 1 to target size,
+        # we only need to apply augmentation here
+        
+        # For now, we can add augmentation transforms here
+        # TODO: Add rotation, flipping, elastic deformation for training diversity
+        return data_dict
+    
+    def _apply_stage2_none_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
+        """
+        Apply Stage 2 'none' preset: deterministic processing for validation/inference.
+        
+        No augmentation is applied - this ensures deterministic behavior.
+        """
+        # No augmentation for validation/inference
+        return data_dict
 
-    def _apply_full_preprocessing(self, volume: np.ndarray) -> np.ndarray:
-        """Apply full preprocessing pipeline (Stage-1 + Stage-2)."""
-        # Stage-1: Basic preprocessing
-        volume = self._crop_to_nonzero(volume)
-        volume = self._volume_wise_znorm(volume)
-
-        # Stage-2: Resize to target size
-        volume = self._resize_volume(volume, self.patch_size)
-
-        return volume
-
-    def _crop_to_nonzero(self, volume: np.ndarray) -> np.ndarray:
-        """Crop volume to nonzero regions."""
-        nonzero_mask = volume != 0
-
-        if not np.any(nonzero_mask):
-            return volume
-
-        nonzero_coords = np.argwhere(nonzero_mask)
-        min_coords = nonzero_coords.min(axis=0)
-        max_coords = nonzero_coords.max(axis=0)
-
-        padding = 2
-        min_coords = np.maximum(min_coords - padding, 0)
-        max_coords = np.minimum(max_coords + padding + 1, np.array(volume.shape))
-
-        cropped = volume[
-            min_coords[0]:max_coords[0],
-            min_coords[1]:max_coords[1],
-            min_coords[2]:max_coords[2]
-        ]
-
-        return cropped
-
-    def _volume_wise_znorm(self, volume: np.ndarray) -> np.ndarray:
-        """Apply volume-wise z-score normalization."""
-        nonzero_mask = volume != 0
-        if not np.any(nonzero_mask):
-            return volume
-
-        nonzero_values = volume[nonzero_mask]
-        mean_val = np.mean(nonzero_values)
-        std_val = np.std(nonzero_values)
-
-        if std_val > 0:
-            normalized = np.zeros_like(volume, dtype=np.float32)
-            normalized[nonzero_mask] = (volume[nonzero_mask] - mean_val) / std_val
-            return normalized
-        else:
-            normalized = np.zeros_like(volume, dtype=np.float32)
-            normalized[nonzero_mask] = volume[nonzero_mask] - mean_val
-            return normalized
-
-    def _resize_volume(self, volume: np.ndarray, target_size: Tuple[int, int, int]) -> np.ndarray:
-        """Resize volume with cropping/padding to exact target size."""
-        current_size = np.array(volume.shape, dtype=int)
-        target_size = np.array(target_size, dtype=int)
+    # NOTE: Custom normalization and cropping methods removed.
+    # We now use Yucca's implementations exclusively for consistency with original fomo3_fusion.py
 
         if np.array_equal(current_size, target_size):
             return volume
@@ -697,27 +652,22 @@ def preprocess_for_inference(
     target_size: Tuple[int, int, int] = (256, 256, 32),
 ) -> np.ndarray:
     """
-    Preprocess single volume for inference using Yucca augmentation pipeline.
-
-    EXACT same as training pipeline: Yucca crop+norm + Yucca crop/pad to patch size.
+    Preprocess single volume for inference using EXACT same Yucca pipeline as original fomo3_fusion.py.
+    
+    This ensures consistency between .npy (training) and .nii.gz (inference) inputs.
     """
-    # Use EXACT patch size from old config
-    patch_size = OLD_TASK3_CONFIG["patch_size"]
-
     # Create nibabel image if needed
     if not hasattr(volume, 'get_fdata'):
         volume = nib.Nifti1Image(volume, np.eye(4))
 
-    # Step 1: Yucca preprocessing EXACTLY like original fomo3_fusion.py
+    # Use EXACT same preprocessing as original fomo3_fusion.py
     images = [volume]
     preprocessed_images, _ = preprocess_case_for_training_without_label(
         images=images,
         normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
-        allow_missing_modalities=False,
         crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-        target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
-        target_size=None,  # EXACT: None for natural shapes like (258, 216, 26)
-        keep_aspect_ratio_when_using_target_size=True,
+        target_spacing=OLD_TASK3_CONFIG["target_spacing"],
+        target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use same target_size as original!
     )
 
     # Normalize return type
@@ -726,33 +676,8 @@ def preprocess_for_inference(
     if isinstance(preprocessed_images, np.ndarray) and preprocessed_images.ndim == 3:
         preprocessed_images = preprocessed_images[None, ...]
 
-    # Get Yucca result
-    yucca_result = preprocessed_images[0]  # Crop+norm only result
-
-    # Apply target size if different from current shape
-    if target_size is not None and yucca_result.shape != target_size:
-        # Use Yucca's CropPad to resize to target size
-        # CropPad expects a 4D image (batch, depth, height, width)
-        if yucca_result.ndim == 3:
-            yucca_result = yucca_result[None, ...]  # Add batch dimension
-
-        # CropPad expects a data dictionary format
-        # Create a 4D label with the same batch and spatial dimensions as the image
-        dummy_label = np.zeros((yucca_result.shape[0], yucca_result.shape[1], yucca_result.shape[2], yucca_result.shape[3]), dtype=np.float32)
-        data_dict = {
-            "image": yucca_result,
-            "label": dummy_label,  # 4D dummy label for CropPad
-        }
-        metadata = {"foreground_locations": []}
-
-        croppad = CropPad(patch_size=target_size)
-        resized_dict = croppad(data_dict, metadata)
-        yucca_result = resized_dict["image"]
-
-        # Remove batch dimension if it was added
-        if yucca_result.ndim == 4 and yucca_result.shape[0] == 1:
-            yucca_result = yucca_result[0]
-
+    # Get result
+    yucca_result = preprocessed_images[0]
     return yucca_result
 
 
@@ -761,23 +686,21 @@ def preprocess_pair_for_inference(
     t2_path: Union[str, Path]
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Preprocess T1/T2 pair for inference using Yucca augmentation pipeline.
+    Preprocess T1/T2 pair for inference using EXACT same Yucca pipeline as original fomo3_fusion.py.
 
-    Processes both modalities together (like dataset) to ensure consistency.
+    Processes both modalities together to ensure spatial alignment and consistency.
     """
     # Load both NIfTI images
     t1_img = nib.load(str(t1_path))
     t2_img = nib.load(str(t2_path))
 
-    # Process BOTH modalities together (same as dataset)
+    # Use EXACT same preprocessing as original fomo3_fusion.py
     preprocessed_images, _ = preprocess_case_for_training_without_label(
-        images=[t1_img, t2_img],  # Process both together
+        images=[t1_img, t2_img],  # Process both together for spatial alignment
         normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
-        allow_missing_modalities=False,
         crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-        target_spacing=OLD_TASK3_CONFIG.get("target_spacing", None),
-        target_size=None,  # EXACT: None for natural shapes like (258, 216, 26)
-        keep_aspect_ratio_when_using_target_size=True,
+        target_spacing=OLD_TASK3_CONFIG["target_spacing"],
+        target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use same target_size as original!
     )
 
     # Extract individual modalities

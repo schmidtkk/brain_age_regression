@@ -529,8 +529,6 @@ class SampleVisualizationCallback(Callback):
             batch_size = t1_input.shape[0] if t1_input is not None else t2_input.shape[0]
             logger.info(f"Labels Shape: {targets.shape}, Batch Size: {batch_size}")
             logger.info(f"Subject IDs: {batch.get('subject_id', 'N/A')}")
-            logger.info(f"Value Range: [0, 1] (original .npy already normalized)")
-            logger.info(f"Yucca Pipeline: Stage 1 (crop+znorm) -> [-3,3], Stage 2 (resize) -> [-3,3]")
 
             self.sample_logged = True
 
@@ -793,6 +791,9 @@ class Task3LightningModule(L.LightningModule):
         # Age normalization parameters
         self.age_mean = config["age_mean"]
         self.age_std = config["age_std"]
+
+        # Storage for validation outputs (Lightning v2.0+ pattern)
+        self.validation_outputs = []
 
         # Save hyperparameters
         self.save_hyperparameters(ignore=['config', 'model', 'training_config'])
@@ -1097,20 +1098,88 @@ class Task3LightningModule(L.LightningModule):
         mse = F.mse_loss(predictions_denorm, targets_denorm).item()
         rmse = np.sqrt(mse)
 
-        # Log metrics (including the missing validation loss!)
+        # Log validation loss
         self.log('val/loss', loss.item(), prog_bar=True)
-        self.log('val/mae', mae, prog_bar=True)
-        self.log('val/rmse', rmse, prog_bar=True)
 
-        # Store outputs for validation recording (don't log to Lightning)
-        # These will be accessed by the validation callback
-
-        return {
-            'mae': mae,
-            'rmse': rmse,
-            'predictions': predictions_denorm.detach().cpu().float().numpy(),
-            'targets': targets_denorm.detach().cpu().float().numpy()
+        # Store predictions and targets for TRUE MAE computation at epoch end
+        output = {
+            'loss': loss.item(),
+            'predictions_denorm': predictions_denorm.detach().cpu(),
+            'targets_denorm': targets_denorm.detach().cpu(),
+            'predictions_norm': predictions.detach().cpu(),
+            'targets_norm': targets.detach().cpu()
         }
+        
+        # Store in instance attribute for epoch-end computation
+        self.validation_outputs.append(output)
+        
+        return output
+
+    def on_validation_epoch_end(self) -> None:
+        """
+        Compute TRUE validation metrics by accumulating all predictions and targets.
+        This fixes the issue where Lightning averages per-batch MAE values.
+        Uses Lightning v2.0+ pattern with instance attribute storage.
+        """
+        if not self.validation_outputs:
+            return
+            
+        # Accumulate all predictions and targets
+        all_predictions_denorm = []
+        all_targets_denorm = []
+        
+        for output in self.validation_outputs:
+            pred_denorm = output['predictions_denorm']
+            targ_denorm = output['targets_denorm']
+            
+            # Handle both single samples and batches
+            if pred_denorm.dim() == 0:  # Single sample
+                all_predictions_denorm.append(pred_denorm)
+                all_targets_denorm.append(targ_denorm)
+            else:  # Batch
+                all_predictions_denorm.extend(pred_denorm)
+                all_targets_denorm.extend(targ_denorm)
+        
+        # Convert to tensors
+        all_predictions_denorm = torch.stack(all_predictions_denorm)
+        all_targets_denorm = torch.stack(all_targets_denorm)
+        
+        # Compute TRUE metrics on denormalized values (actual ages)
+        true_mae = F.l1_loss(all_predictions_denorm, all_targets_denorm)
+        true_mse = F.mse_loss(all_predictions_denorm, all_targets_denorm)
+        true_rmse = torch.sqrt(true_mse)
+        
+        # Compute correlation
+        pred_np = all_predictions_denorm.float().numpy()
+        targ_np = all_targets_denorm.float().numpy()
+        correlation = np.corrcoef(pred_np, targ_np)[0, 1] if len(pred_np) > 1 else 0.0
+        
+        # Compute R²
+        ss_res = torch.sum((all_targets_denorm - all_predictions_denorm) ** 2)
+        ss_tot = torch.sum((all_targets_denorm - torch.mean(all_targets_denorm)) ** 2)
+        r2 = 1 - (ss_res / ss_tot)
+        
+        # Log TRUE metrics (these will override any per-batch averaged ones)
+        self.log('val/mae', true_mae, prog_bar=True)
+        self.log('val/rmse', true_rmse, prog_bar=True)
+        self.log('val/mse', true_mse, prog_bar=False)
+        self.log('val/correlation', correlation, prog_bar=False)
+        self.log('val/r2', r2, prog_bar=False)
+        
+        # Log sample count for verification
+        self.log('val/num_samples', len(all_predictions_denorm), prog_bar=False)
+        
+        logger.info(f"TRUE Validation Metrics (Epoch {self.current_epoch}):")
+        logger.info(f"   📊 Samples: {len(all_predictions_denorm)}")
+        logger.info(f"   🏆 TRUE MAE: {true_mae:.4f} years")
+        logger.info(f"   📊 TRUE RMSE: {true_rmse:.4f} years") 
+        logger.info(f"   📈 Correlation: {correlation:.4f}")
+        logger.info(f"   📈 R²: {r2:.4f}")
+        
+        # Clear outputs for next epoch
+        self.validation_outputs.clear()
+
+
 
     def configure_optimizers(self) -> Dict[str, Any]:
         """Configure optimizer and learning rate scheduler with separate LRs for encoder and head."""

@@ -10,6 +10,9 @@ import os
 
 # Task 3 Configuration
 
+# raw niigz location: /data/weidong/fomo_finetune/fomo-task3
+# preprocessed npy location: /data/weidong/fomo-finetune/Task003_FOMO3_fusion
+
 TASK3_CONFIG: Dict[str, Any] = {
     # Basic Task Information
     "task_name": "Task003_FOMO3",
