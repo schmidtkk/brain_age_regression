@@ -18,11 +18,14 @@ def main():
     parser.add_argument("--batch_size", type=int, default=2, help="Batch size")
     parser.add_argument("--max_epochs", type=int, default=100, help="Max epochs")
     parser.add_argument("--learning_rate", type=float, default=1e-3, help="Learning rate")
-    parser.add_argument("--use_pretrained", action="store_true", default=True, help="Use pretrained weights")
-    parser.add_argument("--no_pretrained", action="store_true", help="Disable pretrained weights")
+    parser.add_argument("--use_pretrained", action="store_true", help="Use pretrained weights")
 
     # Parse arguments (this will handle --help and exit quickly)
     args = parser.parse_args()
+
+    # Validate input arguments
+    if not Path(args.data_dir).exists():
+        raise FileNotFoundError(f"Data directory does not exist: {args.data_dir}")
 
     # Only import heavy modules after argument parsing is successful
     print("Loading training modules...")
@@ -42,17 +45,14 @@ def main():
         'learning_rate': args.learning_rate
     })
 
-    # Handle pretrained weights logic
-    use_pretrained = args.use_pretrained and not args.no_pretrained
-
     # Run training
     if args.k_folds == 1:
         folds = create_kfold_split(args.data_dir, 1)
         result = train_single_fold(args.data_dir, args.fold_index, folds[args.fold_index],
-                                 str(output_dir), config, use_pretrained=use_pretrained)
+                                 str(output_dir), config, use_pretrained=args.use_pretrained)
     else:
         result = train_kfold_cv(args.data_dir, str(output_dir.parent), args.k_folds,
-                              config=config, use_pretrained=use_pretrained)
+                              config=config, use_pretrained=args.use_pretrained)
 
     print(f"Training completed. Results: {result}")
 

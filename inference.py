@@ -99,7 +99,7 @@ def parse_arguments():
 
 def validate_inputs(args):
     """Validate input arguments and files."""
-    logger.info("🔍 Validating inputs...")
+    logger.info("Validating inputs...")
 
     # Check data directory
     data_dir = Path(args.data_dir)
@@ -116,7 +116,7 @@ def validate_inputs(args):
     if not subjects:
         raise ValueError(f"No valid subjects found in {data_dir}")
 
-    logger.info(f"✅ Found {len(subjects)} subjects to process")
+    logger.info(f"Found {len(subjects)} subjects to process")
 
     # Log subject types
     npy_count = sum(1 for s in subjects if s["format"] == "npy")
@@ -131,144 +131,142 @@ def validate_inputs(args):
         if not validation_path.exists():
             logger.warning(f"Validation labels file not found: {validation_path}")
         else:
-            logger.info(f"✅ Validation labels will be loaded from: {validation_path}")
+            logger.info(f"Validation labels will be loaded from: {validation_path}")
 
     return subjects
 
 
 def load_validation_labels(validation_path: str, subjects: list) -> Optional[dict]:
     """Load validation labels if available."""
-    try:
-        import pandas as pd
+    import pandas as pd
 
-        # Load validation data
-        if validation_path.endswith('.csv'):
-            df = pd.read_csv(validation_path)
-        elif validation_path.endswith('.json'):
-            with open(validation_path, 'r') as f:
-                data = json.load(f)
-            df = pd.DataFrame(data)
-        else:
-            # Assume text file with subject_id,age pairs
-            df = pd.read_csv(validation_path, sep=r'\s+', header=None, names=['subject_id', 'age'])
-
-        # Create lookup dictionary
-        validation_labels = {}
-        for _, row in df.iterrows():
-            subject_id = str(row['subject_id'])
-            age = float(row['age'])
-            validation_labels[subject_id] = age
-
-        logger.info(f"✅ Loaded validation labels for {len(validation_labels)} subjects")
-        return validation_labels
-
-    except Exception as e:
-        logger.warning(f"Failed to load validation labels: {e}")
+    validation_path = Path(validation_path)
+    if not validation_path.exists():
+        logger.warning(f"Validation labels file not found: {validation_path}")
         return None
+
+    # Load validation data based on file extension
+    if validation_path.suffix == '.csv':
+        df = pd.read_csv(validation_path)
+    elif validation_path.suffix == '.json':
+        with open(validation_path, 'r') as f:
+            data = json.load(f)
+        df = pd.DataFrame(data)
+    else:
+        # Assume text file with subject_id,age pairs
+        df = pd.read_csv(validation_path, sep=r'\s+', header=None, names=['subject_id', 'age'])
+
+    # Validate required columns
+    if 'subject_id' not in df.columns or 'age' not in df.columns:
+        logger.warning("Validation file missing required columns: subject_id, age")
+        return None
+
+    # Create lookup dictionary
+    validation_labels = {}
+    for _, row in df.iterrows():
+        subject_id = str(row['subject_id'])
+        age = float(row['age'])
+        validation_labels[subject_id] = age
+
+    logger.info(f"Loaded validation labels for {len(validation_labels)} subjects")
+    return validation_labels
 
 
 def main():
     """Main inference function."""
-    try:
-        # Parse arguments
-        args = parse_arguments()
+    # Parse arguments
+    args = parse_arguments()
 
-        logger.info("🧠 Task 3 - Brain Age Regression Inference")
-        logger.info("=" * 60)
+    logger.info("Brain Age Regression Inference")
+    logger.info("=" * 60)
 
-        # Validate inputs
-        subjects = validate_inputs(args)
+    # Validate inputs
+    subjects = validate_inputs(args)
 
-        # Setup device
-        device = setup_inference_device(args.device)
+    # Setup device
+    device = setup_inference_device(args.device)
 
-        # Create inference configuration
-        config = InferenceConfig(
-            batch_size=args.batch_size,
-            device=device,
-            verbose=args.verbose
-        )
+    # Create inference configuration
+    config = InferenceConfig(
+        batch_size=args.batch_size,
+        device=device,
+        verbose=args.verbose
+    )
 
-        logger.info("📋 Inference Configuration:")
-        logger.info(f"   Device: {device}")
-        logger.info(f"   Batch size: {config.batch_size}")
-        logger.info(f"   Output format: {args.output_format}")
+    logger.info("Inference Configuration:")
+    logger.info(f"   Device: {device}")
+    logger.info(f"   Batch size: {config.batch_size}")
+    logger.info(f"   Output format: {args.output_format}")
 
-        # Load validation labels if provided
-        validation_labels = None
-        if args.validation_labels:
-            validation_labels = load_validation_labels(args.validation_labels, subjects)
+    # Load validation labels if provided
+    validation_labels = None
+    if args.validation_labels:
+        validation_labels = load_validation_labels(args.validation_labels, subjects)
 
-        # Run inference
-        logger.info("\n🚀 Starting inference...")
-        results_summary = run_inference_on_directory(
-            data_dir=args.data_dir,
-            checkpoint_path=args.checkpoint_path,
-            output_path=args.output_path,
-            config=config
-        )
+    # Run inference
+    logger.info("\nStarting inference...")
+    results_summary = run_inference_on_directory(
+        data_dir=args.data_dir,
+        checkpoint_path=args.checkpoint_path,
+        output_path=args.output_path,
+        config=config
+    )
 
-        # Validation if labels provided
-        validation_metrics = None
-        if validation_labels and results_summary.get("processed_subjects"):
-            logger.info("\n🔬 Running validation...")
+    # Validation if labels provided
+    validation_metrics = None
+    if validation_labels and results_summary.get("processed_subjects"):
+        logger.info("\nRunning validation...")
 
-            # Extract predictions and targets for validation subjects
-            predictions = []
-            targets = []
+        # Extract predictions and targets for validation subjects
+        predictions = []
+        targets = []
 
-            for subject_id, pred_age in zip(
-                results_summary["processed_subjects"],
-                results_summary.get("predictions", [])
-            ):
-                if subject_id in validation_labels:
-                    predictions.append(pred_age)
-                    targets.append(validation_labels[subject_id])
+        for subject_id, pred_age in zip(
+            results_summary["processed_subjects"],
+            results_summary.get("predictions", [])
+        ):
+            if subject_id in validation_labels:
+                predictions.append(pred_age)
+                targets.append(validation_labels[subject_id])
 
-            if predictions and targets:
-                import numpy as np
-                validation_metrics = validate_model_predictions(
-                    predictions=np.array(predictions),
-                    targets=np.array(targets),
-                    subject_ids=[sid for sid in results_summary["processed_subjects"] if sid in validation_labels]
-                )
-
-                logger.info("📊 Validation Results:")
-                logger.info(".3f")
-                logger.info(".3f")
-                logger.info(".3f")
-
-        # Create detailed report if requested
-        if args.create_report:
-            report_path = Path(args.output_path).parent / "inference_report.json"
-            create_inference_report(
-                results_summary=results_summary,
-                validation_metrics=validation_metrics,
-                output_path=str(report_path)
+        if predictions and targets:
+            import numpy as np
+            validation_metrics = validate_model_predictions(
+                predictions=np.array(predictions),
+                targets=np.array(targets),
+                subject_ids=[sid for sid in results_summary["processed_subjects"] if sid in validation_labels]
             )
-            logger.info(f"📄 Detailed report saved to: {report_path}")
 
-        # Final summary
-        logger.info("\n" + "=" * 60)
-        logger.info("🎯 INFERENCE COMPLETED")
-        logger.info("=" * 60)
-        logger.info(f"✅ Total subjects: {results_summary['total_subjects']}")
-        logger.info(f"✅ Successfully processed: {results_summary['successful_subjects']}")
-        logger.info(f"❌ Failed: {results_summary['failed_subjects']}")
+            logger.info("Validation Results:")
+            logger.info(f"   MAE: {validation_metrics['mae']:.3f}")
+            logger.info(f"   RMSE: {validation_metrics['rmse']:.3f}")
+            logger.info(f"   R2: {validation_metrics['r2']:.3f}")
 
-        if results_summary['successful_subjects'] > 0:
-            logger.info(".2f")
-            logger.info(f"📁 Results saved to: {args.output_path}")
+    # Create detailed report if requested
+    if args.create_report:
+        report_path = Path(args.output_path).parent / "inference_report.json"
+        create_inference_report(
+            results_summary=results_summary,
+            validation_metrics=validation_metrics,
+            output_path=str(report_path)
+        )
+        logger.info(f"Detailed report saved to: {report_path}")
 
-        logger.info("🎉 Inference completed successfully!")
+    # Final summary
+    logger.info("\n" + "=" * 60)
+    logger.info("INFERENCE COMPLETED")
+    logger.info("=" * 60)
+    logger.info(f"Total subjects: {results_summary['total_subjects']}")
+    logger.info(f"Successfully processed: {results_summary['successful_subjects']}")
+    logger.info(f"Failed: {results_summary['failed_subjects']}")
 
-        return 0
+    if results_summary['successful_subjects'] > 0:
+        logger.info(f"Mean predicted age: {results_summary.get('mean_age', 0):.2f}")
+        logger.info(f"Results saved to: {args.output_path}")
 
-    except Exception as e:
-        logger.error(f"❌ Inference failed: {e}")
-        import traceback
-        traceback.print_exc()
-        return 1
+    logger.info("Inference completed successfully!")
+
+    return 0
 
 
 def run_inference_cli():

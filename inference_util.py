@@ -88,7 +88,7 @@ def load_trained_model(
         model = model.to(device)
         model.eval()
 
-        logger.info(f"✅ Model loaded successfully on {device}")
+        logger.info(f"Model loaded successfully on {device}")
         return model
 
     except Exception as e:
@@ -183,7 +183,7 @@ def save_results(
 
     if output_format.lower() == "csv":
         results_df.to_csv(output_path, index=False)
-        logger.info(f"✅ Results saved to: {output_path}")
+        logger.info(f"Results saved to: {output_path}")
 
     elif output_format.lower() == "json":
         results_dict = {
@@ -199,7 +199,7 @@ def save_results(
 
         with open(output_path, 'w') as f:
             json.dump(results_dict, f, indent=2)
-        logger.info(f"✅ Results saved to: {output_path}")
+        logger.info(f"Results saved to: {output_path}")
 
     else:
         raise ValueError(f"Unsupported output format: {output_format}")
@@ -223,58 +223,60 @@ def run_inference_on_subject(
     Returns:
         Dictionary with prediction results
     """
-    try:
-        # Load and preprocess data based on format
-        if subject_data["format"] == "nii.gz":
-            # Load NIfTI files
-            t1_img, t2_img = load_nifti_pair(
-                subject_data["t1_path"],
-                subject_data["t2_path"]
-            )
-
-            # Preprocess
-            t1_processed = preprocess_for_inference(t1_img, config.target_size)
-            t2_processed = preprocess_for_inference(t2_img, config.target_size)
-
-        elif subject_data["format"] == "npy":
-            # Load NPY files
-            t1_data = np.load(subject_data["t1_path"])
-            t2_data = np.load(subject_data["t2_path"])
-
-            # Apply consistent preprocessing
-            from preprocessing import _apply_full_preprocessing
-            t1_processed = _apply_full_preprocessing(t1_data, config.target_size)
-            t2_processed = _apply_full_preprocessing(t2_data, config.target_size)
-
-        else:
-            raise ValueError(f"Unsupported format: {subject_data['format']}")
-
-        # Convert to tensors
-        t1_tensor = torch.from_numpy(t1_processed).float().unsqueeze(0).unsqueeze(0)
-        t2_tensor = torch.from_numpy(t2_processed).float().unsqueeze(0).unsqueeze(0)
-
-        # Run inference
-        predictions = run_inference_batch(model, t1_tensor, t2_tensor, device)
-
-        # Postprocess predictions
-        denormalized_predictions = postprocess_predictions(
-            predictions, config.age_mean, config.age_std
+    # Load and preprocess data based on format
+    if subject_data["format"] == "nii.gz":
+        # Validate paths exist
+        if not os.path.exists(subject_data["t1_path"]):
+            raise FileNotFoundError(f"T1 file not found: {subject_data['t1_path']}")
+        if not os.path.exists(subject_data["t2_path"]):
+            raise FileNotFoundError(f"T2 file not found: {subject_data['t2_path']}")
+            
+        # Load NIfTI files
+        t1_img, t2_img = load_nifti_pair(
+            subject_data["t1_path"],
+            subject_data["t2_path"]
         )
 
-        return {
-            "subject_id": subject_data["subject_id"],
-            "predicted_age": float(denormalized_predictions[0]),
-            "success": True
-        }
+        # Preprocess
+        t1_processed = preprocess_for_inference(t1_img, config.target_size)
+        t2_processed = preprocess_for_inference(t2_img, config.target_size)
 
-    except Exception as e:
-        logger.error(f"Failed to process subject {subject_data['subject_id']}: {e}")
-        return {
-            "subject_id": subject_data["subject_id"],
-            "predicted_age": None,
-            "success": False,
-            "error": str(e)
-        }
+    elif subject_data["format"] == "npy":
+        # Validate paths exist
+        if not os.path.exists(subject_data["t1_path"]):
+            raise FileNotFoundError(f"T1 NPY file not found: {subject_data['t1_path']}")
+        if not os.path.exists(subject_data["t2_path"]):
+            raise FileNotFoundError(f"T2 NPY file not found: {subject_data['t2_path']}")
+            
+        # Load NPY files
+        t1_data = np.load(subject_data["t1_path"])
+        t2_data = np.load(subject_data["t2_path"])
+
+        # Apply consistent preprocessing
+        from preprocessing import _apply_full_preprocessing
+        t1_processed = _apply_full_preprocessing(t1_data, config.target_size)
+        t2_processed = _apply_full_preprocessing(t2_data, config.target_size)
+
+    else:
+        raise ValueError(f"Unsupported format: {subject_data['format']}")
+
+    # Convert to tensors
+    t1_tensor = torch.from_numpy(t1_processed).float().unsqueeze(0).unsqueeze(0)
+    t2_tensor = torch.from_numpy(t2_processed).float().unsqueeze(0).unsqueeze(0)
+
+    # Run inference
+    predictions = run_inference_batch(model, t1_tensor, t2_tensor, device)
+
+    # Postprocess predictions
+    denormalized_predictions = postprocess_predictions(
+        predictions, config.age_mean, config.age_std
+    )
+
+    return {
+        "subject_id": subject_data["subject_id"],
+        "predicted_age": float(denormalized_predictions[0]),
+        "success": True
+    }
 
 
 def run_inference_on_directory(
@@ -295,7 +297,7 @@ def run_inference_on_directory(
     Returns:
         Dictionary with results summary
     """
-    logger.info("🚀 Starting batch inference...")
+    logger.info("Starting batch inference...")
     logger.info(f"   Data directory: {data_dir}")
     logger.info(f"   Checkpoint: {checkpoint_path}")
     logger.info(f"   Output: {output_path}")
@@ -360,7 +362,7 @@ def run_inference_on_directory(
             "error": "No subjects were successfully processed"
         }
 
-    logger.info("✅ Inference completed!")
+    logger.info("Inference completed!")
     logger.info(f"   Processed {successful_subjects}/{len(subjects)} subjects successfully")
 
     if successful_subjects > 0:
@@ -445,7 +447,7 @@ def create_inference_report(
     with open(output_path, 'w') as f:
         json.dump(report, f, indent=2, default=str)
 
-    logger.info(f"✅ Inference report saved to: {output_path}")
+    logger.info(f"Inference report saved to: {output_path}")
 
 
 # =============================================================================
@@ -479,23 +481,18 @@ def check_model_compatibility(
     Returns:
         True if compatible, False otherwise
     """
-    try:
-        # Create dummy input
-        dummy_input = torch.randn(*input_shape)
+    # Create dummy input
+    dummy_input = torch.randn(*input_shape)
 
-        # Run forward pass
-        with torch.no_grad():
-            output = model(dummy_input, dummy_input)
+    # Run forward pass
+    with torch.no_grad():
+        output = model(dummy_input, dummy_input)
 
-        logger.info(f"✅ Model compatibility check passed")
-        logger.info(f"   Input shape: {dummy_input.shape}")
-        logger.info(f"   Output shape: {output.shape}")
+    logger.info(f"Model compatibility check passed")
+    logger.info(f"   Input shape: {dummy_input.shape}")
+    logger.info(f"   Output shape: {output.shape}")
 
-        return True
-
-    except Exception as e:
-        logger.error(f"❌ Model compatibility check failed: {e}")
-        return False
+    return True
 
 
 def compute_inference_stats(
@@ -533,14 +530,14 @@ def compute_inference_stats(
 
 if __name__ == "__main__":
     # Test inference utilities
-    print("🧠 Testing Task 3 Inference Utilities...")
+    print("Testing Task 3 Inference Utilities...")
 
     # Test configuration
     config = InferenceConfig()
-    print(f"✅ Created config: batch_size={config.batch_size}, device={config.device}")
+    print(f"Created config: batch_size={config.batch_size}, device={config.device}")
 
     # Test device setup
     device = setup_inference_device()
-    print(f"✅ Device setup: {device}")
+    print(f"Device setup: {device}")
 
-    print("✅ Inference utilities ready!")
+    print("Inference utilities ready!")

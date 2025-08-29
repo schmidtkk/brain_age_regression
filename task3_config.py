@@ -23,8 +23,18 @@ TASK3_CONFIG: Dict[str, Any] = {
     "use_single_modality": True,  # Set to True to use T2 only
     "single_modality": "T2",       # Which modality to use when single_modality is True
 
+    # Yucca Pipeline Configuration for Training/Inference
+    "use_yucca_pipeline": True,     # Use Yucca preprocessing pipeline
+    "yucca_input_format": "npy",    # Training uses npy format
+    "yucca_inference_format": "nii.gz",  # Inference uses nii.gz format
+
+    # Data Directories (IMPORTANT - DO NOT MIX THESE!)
+    "raw_data_dir": "/data/weidong/fomo_finetune/fomo-task3",        # Raw nii.gz files for inference
+    "preprocessed_data_dir": "/data/weidong/fomo-finetune/Task003_FOMO3_fusion",  # Pre-processed npy files for training
+
     # Preprocessing Backend Configuration
     "use_monai_preprocessing": False,  # Set to True to use MONAI instead of Yucca
+    "monai_available": False,  # Will be set to True if MONAI imports successfully
     
     # MONAI is REQUIRED: pip install monai[all] nibabel
     # MONAI offers more advanced augmentations
@@ -51,9 +61,9 @@ TASK3_CONFIG: Dict[str, Any] = {
     "patch_size": [256, 256, 32],
 
     # Training Configuration
-    "batch_size": 1,
+    "batch_size": 1,  # Set to 1 as requested
     "num_workers": 4,
-    "epochs": 100,
+    "epochs": 5,
     "learning_rate": 1e-4,
     "base_lr": 1e-4,         # Head/other layers LR
     "encoder_lr": 1e-5,      # Encoder LR
@@ -112,6 +122,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     # Hardware
     "precision": "bf16-mixed",
     "num_devices": 1,
+    "devices": [0],  # Use GPU 0
     "gradient_clip_val": 1.0,
     "gradient_clip_algo": "norm",
 }
@@ -154,7 +165,7 @@ MODEL_HYPERPARAMS = {
 
 TRAINING_HYPERPARAMS = {
     # Basic Training
-    "epochs": 100,
+    "epochs": 5,
     "batch_size": 1,
     "num_workers": 4,
     "pin_memory": True,
@@ -378,8 +389,8 @@ if __name__ == "__main__":
     # Test configuration validation
     try:
         config = get_task3_config()
-        print("✅ Task 3 configuration validation passed!")
+        print("Task 3 configuration validation passed!")
         print_task3_config_summary()
     except ValueError as e:
-        print(f"❌ Task 3 configuration validation failed: {e}")
+        print(f"Task 3 configuration validation failed: {e}")
         exit(1)

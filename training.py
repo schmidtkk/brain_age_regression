@@ -173,11 +173,15 @@ class CheckpointMetricsCallback(Callback):
         """Save latest checkpoint at the end of each epoch (no individual epoch checkpoints)."""
         current_epoch = trainer.current_epoch
 
+        # Create latest directory if it doesn't exist
+        latest_dir = self.checkpoints_dir / "latest"
+        latest_dir.mkdir(parents=True, exist_ok=True)
+
         # Save current model as latest checkpoint
-        latest_path = self.checkpoints_dir / "latest.ckpt"
+        latest_path = latest_dir / "latest.ckpt"
         trainer.save_checkpoint(latest_path)
 
-        logger.info(f"Latest checkpoint updated: latest.ckpt (Epoch {current_epoch})")
+        logger.info(f"Latest checkpoint updated: latest/latest.ckpt (Epoch {current_epoch})")
 
     @rank_zero_only
     def on_validation_epoch_end(self, trainer, pl_module):
@@ -190,28 +194,33 @@ class CheckpointMetricsCallback(Callback):
             self.best_mae = current_mae
             self.best_epoch = current_epoch
 
+            # Create best directory if it doesn't exist
+            best_dir = self.checkpoints_dir / "best"
+            best_dir.mkdir(parents=True, exist_ok=True)
+
             # Save current model as best checkpoint
-            best_path = self.checkpoints_dir / "best.ckpt"
+            best_path = best_dir / "best.ckpt"
             trainer.save_checkpoint(best_path)
 
-            # Create metrics indicator file
-            metrics_filename = f"mae={current_mae:.4f}.txt"
-            metrics_path = self.checkpoints_dir / metrics_filename
-
-            metrics_content = f"Best Model Metrics\n"
-            metrics_content += "=" * 50 + "\n"
-            metrics_content += f"Epoch: {current_epoch}\n"
-            metrics_content += f"MAE: {current_mae:.4f}\n"
-            metrics_content += f"RMSE: {trainer.callback_metrics.get('val/rmse', 'N/A')}\n"
-            metrics_content += f"Checkpoint: best.ckpt\n"
-            metrics_content += f"Timestamp: {trainer.current_epoch}\n"
-            metrics_content += "=" * 50 + "\n"
-
-            with open(metrics_path, 'w') as f:
-                f.write(metrics_content)
-
             logger.info(f"New best MAE: {current_mae:.4f} (Epoch {current_epoch})")
-            logger.info(f"Metrics saved to: {metrics_filename}")
+            logger.info(f"Best checkpoint saved to: best/best.ckpt")
+
+        # Create epoch metrics file for every epoch
+        epoch_metrics_filename = f"epoch{current_epoch:03d}_mae={current_mae:.4f}.txt"
+        epoch_metrics_path = self.checkpoints_dir / epoch_metrics_filename
+
+        epoch_metrics_content = f"Epoch {current_epoch} Metrics\n"
+        epoch_metrics_content += "=" * 50 + "\n"
+        epoch_metrics_content += f"Epoch: {current_epoch}\n"
+        epoch_metrics_content += f"MAE: {current_mae:.4f}\n"
+        epoch_metrics_content += f"RMSE: {trainer.callback_metrics.get('val/rmse', 'N/A')}\n"
+        epoch_metrics_content += f"Timestamp: {trainer.current_epoch}\n"
+        epoch_metrics_content += "=" * 50 + "\n"
+
+        with open(epoch_metrics_path, 'w') as f:
+            f.write(epoch_metrics_content)
+
+        logger.info(f"Epoch metrics saved to: {epoch_metrics_filename}")
 
         # Clean up old metrics files (keep only the best one)
         self._cleanup_old_metrics()
@@ -765,7 +774,7 @@ class Task3LightningModule(L.LightningModule):
             # Try to load T1 and T2 pretrained weights
             pretrained_paths = self._get_pretrained_paths()
             if pretrained_paths:
-                logger.info("🔄 Loading pretrained weights for T1/T2 modalities...")
+                logger.info("Loading pretrained weights for T1/T2 modalities...")
                 # Create model first
                 self.model = create_task3_fusion_model(config)
                 # Then load our custom weights with key matching counter
@@ -856,7 +865,7 @@ class Task3LightningModule(L.LightningModule):
                 tensor_params = [k for k, v in state_dict.items() if isinstance(v, torch.Tensor)]
                 total_params = sum(v.numel() for v in state_dict.values() if isinstance(v, torch.Tensor))
 
-                logger.info(f"   ✅ {modality.upper()} weights: {len(tensor_params)} tensors, {total_params:,} parameters")
+                logger.info(f"   {modality.upper()} weights: {len(tensor_params)} tensors, {total_params:,} parameters")
 
                 # Load weights into the appropriate encoder
                 if self.model.use_single_modality:
@@ -883,16 +892,16 @@ class Task3LightningModule(L.LightningModule):
                         failed_modalities.append(modality)
 
             except Exception as e:
-                logger.error(f"   ❌ Failed to load {modality.upper()} weights: {e}")
+                logger.error(f"   Failed to load {modality.upper()} weights: {e}")
                 failed_modalities.append(modality)
 
         if loaded_modalities:
-            logger.info(f"✅ Successfully loaded weights for: {', '.join([m.upper() for m in loaded_modalities])}")
+            logger.info(f"Successfully loaded weights for: {', '.join([m.upper() for m in loaded_modalities])}")
 
         if failed_modalities:
             logger.warning(f"Failed to load weights for: {', '.join([m.upper() for m in failed_modalities])}")
 
-        logger.info("✅ Task3LightningModule initialized")
+        logger.info("Task3LightningModule initialized")
         logger.info(f"   Model parameters: {sum(p.numel() for p in self.model.parameters()):,}")
 
     def _load_encoder_weights(self, encoder, state_dict, modality_name):
@@ -982,7 +991,7 @@ class Task3LightningModule(L.LightningModule):
 
     def _debug_tensor_info(self, batch: Dict[str, torch.Tensor], phase: str):
         """Debug tensor shapes and value ranges."""
-        logger.info(f"🔍 {phase} Tensor Information:")
+        logger.info(f"{phase} Tensor Information:")
 
         # Check available modalities in batch
         available_modalities = []
@@ -1092,6 +1101,9 @@ class Task3LightningModule(L.LightningModule):
         self.log('val/loss', loss.item(), prog_bar=True)
         self.log('val/mae', mae, prog_bar=True)
         self.log('val/rmse', rmse, prog_bar=True)
+
+        # Store outputs for validation recording (don't log to Lightning)
+        # These will be accessed by the validation callback
 
         return {
             'mae': mae,
@@ -1212,18 +1224,20 @@ def create_kfold_split(
     for subject in subjects:
         # Load age from label file
         label_path = subject["label_path"]
-        try:
-            with open(label_path, 'r') as f:
-                content = f.read().strip()
-                if not content:  # Empty file
-                    logger.warning(f"Skipping subject {subject['subject_id']}: empty label file")
-                    continue
-                age = float(content)
-                ages.append(age)
-                subject_ids.append(subject["subject_id"])
-        except (ValueError, FileNotFoundError) as e:
-            logger.warning(f"Skipping subject {subject['subject_id']}: invalid label file ({e})")
+        
+        # Validate label file exists
+        if not os.path.exists(label_path):
+            logger.warning(f"Skipping subject {subject['subject_id']}: label file not found")
             continue
+            
+        with open(label_path, 'r') as f:
+            content = f.read().strip()
+            if not content:  # Empty file
+                logger.warning(f"Skipping subject {subject['subject_id']}: empty label file")
+                continue
+            age = float(content)
+            ages.append(age)
+            subject_ids.append(subject["subject_id"])
 
     # Handle special cases
     if k_folds == 1:
@@ -1262,6 +1276,7 @@ def train_single_fold(
     output_dir: str,
     config: Optional[Dict[str, Any]] = None,
     use_pretrained: bool = True,
+    additional_callbacks: Optional[List[Callback]] = None,
     **kwargs
 ) -> Dict[str, float]:
     """
@@ -1288,24 +1303,27 @@ def train_single_fold(
     train_subjects = fold_split["train_subjects"]
     val_subjects = fold_split["val_subjects"]
 
-    # For now, we'll use the full dataset and let the dataloader handle splitting
-    # In a real implementation, you'd filter the dataset by subjects
+    # Create data loaders with proper subject filtering and batch size from config
+    batch_size = config.get('batch_size', 1) if config else 1
+
     train_loader = create_data_loader(
         data_root=data_root,
-        batch_size=2,
-        num_workers=4,
+        batch_size=batch_size,
+        num_workers=config.get('num_workers', 4) if config else 4,
         split="train",
         shuffle=True,
-        config=config
+        config=config,
+        subject_filter=train_subjects  # Filter by fold subjects
     )
 
     val_loader = create_data_loader(
         data_root=data_root,
-        batch_size=2,
-        num_workers=4,
-        split="val",  # Using val split
+        batch_size=batch_size,
+        num_workers=config.get('num_workers', 4) if config else 4,
+        split="val",
         shuffle=False,
-        config=config
+        config=config,
+        subject_filter=val_subjects  # Filter by fold subjects
     )
 
     # Create model
@@ -1324,6 +1342,10 @@ def train_single_fold(
         AgeNormalizationCallback(),  # Age normalization monitoring
         TrainingMetricsPlotCallback(plot_dir=fold_dir / "plots", plot_every_n_epochs=config.get("plot_every_n_epochs", 1), smooth_window=10)  # Add plotting callback
     ]
+
+    # Add additional callbacks if provided
+    if additional_callbacks:
+        callbacks.extend(additional_callbacks)
 
     # Add early stopping if enabled
     if config.get("early_stopping", False):
@@ -1355,10 +1377,10 @@ def train_single_fold(
         max_epochs=max_epochs,
         callbacks=callbacks,
         logger=tensorboard_logger,
-        precision="bf16-mixed",
-        accelerator="auto",
-        devices="auto",
-        gradient_clip_val=1.0,
+        precision=config.get("precision", "bf16-mixed"),
+        accelerator="gpu",
+        devices=config.get("devices", [0]),
+        gradient_clip_val=config.get("gradient_clip_val", 1.0),
         # Removed log_every_n_steps for epoch-based logging
     )
 
@@ -1370,9 +1392,9 @@ def train_single_fold(
 
     fold_results = {
         "fold_idx": fold_idx,
-        "best_val_mae": best_metrics.get("val/mae", float('inf')),
-        "best_val_rmse": best_metrics.get("val/rmse", float('inf')),
-        "checkpoint_path": str(checkpoints_dir / "best.ckpt")  # Best checkpoint path
+        "best_val_mae": float(best_metrics.get("val/mae", float('inf'))),
+        "best_val_rmse": float(best_metrics.get("val/rmse", float('inf'))),
+        "checkpoint_path": str(checkpoints_dir / "best" / "best.ckpt")  # Best checkpoint path
     }
 
     logger.info(".3f")
@@ -1418,7 +1440,7 @@ def train_kfold_cv(
 
     # Train each fold
     for fold_idx, fold_split in enumerate(fold_splits):
-        logger.info(f"\n🔄 Starting fold {fold_idx + 1}/{k_folds}")
+        logger.info(f"\nStarting fold {fold_idx + 1}/{k_folds}")
         logger.info(f"   Train subjects: {len(fold_split['train_subjects'])}")
         logger.info(f"   Val subjects: {len(fold_split['val_subjects'])}")
 
@@ -1454,13 +1476,13 @@ def train_kfold_cv(
 
     # Print final results
     logger.info("\n" + "=" * 60)
-    logger.info("🎯 CROSS-VALIDATION RESULTS")
+    logger.info("CROSS-VALIDATION RESULTS")
     logger.info("=" * 60)
     logger.info(".3f")
     logger.info(".3f")
     logger.info(".3f")
     logger.info(".3f")
-    logger.info(f"📁 Results saved to: {results_file}")
+    logger.info(f"Results saved to: {results_file}")
 
     return cv_results
 

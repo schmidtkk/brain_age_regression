@@ -22,18 +22,36 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from task3_config import get_task3_config, get_data_processing_hyperparams
 
-# MONAI imports (REQUIRED for MONAI preprocessing)
-from monai.data import Dataset as MONAIDataset, DataLoader as MONAIDataLoader
-from monai.transforms import (
-    Compose, LoadImaged, EnsureChannelFirstd, Orientationd, Spacingd,
-    NormalizeIntensityd, RandAffined, RandFlipd, RandGaussianNoised, RandGaussianSmoothd,
-    RandBiasFieldd, EnsureTyped, ConcatItemsd, ResizeWithPadOrCropd
-)
+# MONAI imports (OPTIONAL - only loaded when MONAI preprocessing is enabled)
+try:
+    from monai.data import Dataset as MONAIDataset, DataLoader as MONAIDataLoader
+    from monai.transforms import (
+        Compose, LoadImaged, EnsureChannelFirstd, Orientationd, Spacingd,
+        NormalizeIntensityd, RandAffined, RandFlipd, RandGaussianNoised, RandGaussianSmoothd,
+        RandBiasFieldd, EnsureTyped, ConcatItemsd, ResizeWithPadOrCropd
+    )
+    MONAI_AVAILABLE = True
+except ImportError as e:
+    print(f"Warning: MONAI not available: {e}")
+    print("MONAI preprocessing will not be available. Using Yucca pipeline only.")
+    MONAI_AVAILABLE = False
+
+    # Create dummy classes to prevent import errors
+    class MONAIDataset:
+        pass
+    class MONAIDataLoader:
+        pass
+    class Compose:
+        pass
 
 # Import Yucca preprocessing and augmentation - REQUIRED for Task 3 pipeline
 from yucca.functional.preprocessing import preprocess_case_for_training_without_label
 from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
 from yucca.modules.data.augmentation.transforms.formatting import NumpyToTorch
+
+# Update config with MONAI availability
+config = get_task3_config()
+config["monai_available"] = MONAI_AVAILABLE
 
 # Exact configuration from old pipeline
 OLD_TASK3_CONFIG = {
@@ -71,6 +89,7 @@ class Task3Dataset(Dataset):
         split: str = "train",
         input_format: Optional[str] = None,  # "auto", "npy", "nii.gz"
         transform: Optional[callable] = None,
+        subject_filter: Optional[List[str]] = None,  # List of subject IDs to include
     ):
         """
         Initialize Task 3 dataset.
@@ -80,6 +99,7 @@ class Task3Dataset(Dataset):
             split: Data split ("train", "val", "test")
             input_format: Force specific input format ("auto" for detection)
             transform: Optional data augmentation transforms
+            subject_filter: List of subject IDs to include (for cross-validation folds)
         """
         super().__init__()
 
@@ -92,6 +112,7 @@ class Task3Dataset(Dataset):
         self.split = split
         self.transform = transform
         self.input_format = input_format or "auto"
+        self.subject_filter = subject_filter
 
         # Extract key parameters - use EXACT values from old pipeline
         self.patch_size = tuple(self.config["patch_size"])
@@ -105,7 +126,7 @@ class Task3Dataset(Dataset):
         self.samples = []
         self._load_data()
 
-        print(f"✅ Task3Dataset initialized: {len(self.samples)} samples, split: {split}")
+        print(f"Task3Dataset initialized: {len(self.samples)} samples, split: {split}")
 
     def _load_data(self):
         """Load and validate data samples."""
@@ -116,9 +137,9 @@ class Task3Dataset(Dataset):
         if self.input_format == "auto":
             self.input_format = self._detect_input_format()
             if self.input_format != "auto":  # Only print if we actually detected something
-                print(f"🔍 Auto-detected input format: {self.input_format}")
+                print(f"Auto-detected input format: {self.input_format}")
             else:
-                print(f"🔍 Auto-detected input format: no files found (empty directory)")
+                print(f"Auto-detected input format: no files found (empty directory)")
 
         # Load samples based on detected format
         if self.input_format == "npy":
@@ -163,6 +184,13 @@ class Task3Dataset(Dataset):
         if not subject_dirs:
             raise FileNotFoundError(f"No valid subject directories found in {self.data_root}")
 
+        # Apply subject filtering if specified
+        if self.subject_filter is not None:
+            subject_dirs = [sd for sd in subject_dirs if sd.name in self.subject_filter]
+            if not subject_dirs:
+                print(f"WARNING: No subjects match the filter criteria: {self.subject_filter}")
+                return
+
         # Create samples
         for subject_dir in subject_dirs:
             sample = {
@@ -174,7 +202,7 @@ class Task3Dataset(Dataset):
             }
             self.samples.append(sample)
 
-        print(f"📁 Loaded {len(self.samples)} .npy samples")
+        print(f"Loaded {len(self.samples)} .npy samples")
 
     def _load_nii_samples(self):
         """Load samples from .nii.gz format (inference data)."""
@@ -219,8 +247,16 @@ class Task3Dataset(Dataset):
         if not subject_dirs:
             raise FileNotFoundError(f"No valid subject directories found in {self.data_root}")
 
+        # Apply subject filtering if specified
+        if self.subject_filter is not None:
+            subject_dirs = [sd for sd in subject_dirs if sd["subject_id"] in self.subject_filter]
+            if not subject_dirs:
+                print(f"WARNING: No subjects match the filter criteria: {self.subject_filter}")
+                self.samples = []
+                return
+
         self.samples = subject_dirs
-        print(f"📁 Loaded {len(self.samples)} .nii.gz samples")
+        print(f"Loaded {len(self.samples)} .nii.gz samples")
 
     def __len__(self) -> int:
         """Return the number of samples."""
@@ -509,6 +545,7 @@ def create_data_loader(
     shuffle: bool = True,
     drop_last: bool = False,
     config=None,
+    subject_filter: Optional[List[str]] = None,
 ) -> DataLoader:
     """
     Create a DataLoader for Task 3 dataset.
@@ -522,6 +559,7 @@ def create_data_loader(
         shuffle: Whether to shuffle the data
         drop_last: Whether to drop the last incomplete batch
         config: Configuration dictionary (for MONAI preprocessing)
+        subject_filter: List of subject IDs to include (for cross-validation folds)
 
     Returns:
         Configured DataLoader
@@ -532,7 +570,7 @@ def create_data_loader(
     # Check if MONAI preprocessing is enabled
     if config.get("use_monai_preprocessing", False):
         # Use MONAI preprocessing (MONAI is now required)
-        logger.info("🔄 Using MONAI preprocessing pipeline")
+        logger.info("Using MONAI preprocessing pipeline")
 
         # For MONAI, we need to discover cases from .nii.gz files
         if input_format == "nii.gz" or input_format is None:
@@ -587,19 +625,21 @@ def create_data_loader(
 
         else:
             # Fallback to regular dataset for .npy files
-            logger.warning("⚠️  MONAI preprocessing enabled but input format is not nii.gz, falling back to Yucca preprocessing")
+            logger.warning("WARNING: MONAI preprocessing enabled but input format is not nii.gz, falling back to Yucca preprocessing")
             dataset = Task3Dataset(
                 data_root=data_root,
                 split=split,
                 input_format=input_format,
+                subject_filter=subject_filter,
             )
     else:
         # Use regular Yucca preprocessing
-        logger.info("🔄 Using Yucca preprocessing pipeline")
+        logger.info("Using Yucca preprocessing pipeline")
         dataset = Task3Dataset(
             data_root=data_root,
             split=split,
             input_format=input_format,
+            subject_filter=subject_filter,
         )
 
     return DataLoader(
@@ -635,18 +675,21 @@ def load_nifti_pair(
 
     logger.info(f"Loading NIfTI pair: {t1_path.name}, {t2_path.name}")
 
-    try:
-        t1_img = nib.load(str(t1_path))
-        t2_img = nib.load(str(t2_path))
+    # Validate paths exist
+    if not t1_path.exists():
+        raise FileNotFoundError(f"T1 file not found: {t1_path}")
+    if not t2_path.exists():
+        raise FileNotFoundError(f"T2 file not found: {t2_path}")
+    
+    # Load NIfTI files
+    t1_img = nib.load(str(t1_path))
+    t2_img = nib.load(str(t2_path))
 
-        if t1_img.get_fdata().shape != t2_img.get_fdata().shape:
-            logger.warning(f"T1 and T2 shapes don't match: T1{t1_img.shape} vs T2{t2_img.shape}")
+    if t1_img.get_fdata().shape != t2_img.get_fdata().shape:
+        logger.warning(f"T1 and T2 shapes don't match: T1{t1_img.shape} vs T2{t2_img.shape}")
 
-        logger.info(f"Loaded NIfTI pair: T1{t1_img.shape}, T2{t2_img.shape}")
-        return t1_img, t2_img
-
-    except Exception as e:
-        raise ValueError(f"Failed to load NIfTI files: {e}")
+    logger.info(f"Loaded NIfTI pair: T1{t1_img.shape}, T2{t2_img.shape}")
+    return t1_img, t2_img
 
 
 def preprocess_for_inference(
@@ -1081,18 +1124,15 @@ class MONAITask3Dataset(Dataset):
 
 def _read_age_from_label(label_file: Path) -> Optional[float]:
     """Parse age from label.txt file (raw age, no normalization)."""
-    try:
-        if not label_file.exists() or label_file.stat().st_size == 0:
-            return None
-
-        txt = label_file.read_text(encoding="utf-8", errors="ignore").strip()
-        if not txt:  # Empty file
-            return None
-
-        m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", txt)
-        return float(m.group(0)) if m else None
-    except Exception:
+    if not label_file.exists() or label_file.stat().st_size == 0:
         return None
+
+    txt = label_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not txt:  # Empty file
+        return None
+
+    m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", txt)
+    return float(m.group(0)) if m else None
 
 
 def discover_cases_monai(
@@ -1361,7 +1401,7 @@ def test_preprocessing_toggle():
     print()
 
     if config.get("use_monai_preprocessing", False):
-        print("✅ Using MONAI preprocessing pipeline (required)")
+        print("Using MONAI preprocessing pipeline (required)")
         print("Features:")
         print("  • LoadImaged, EnsureChannelFirstd, Orientationd")
         print("  • Advanced augmentations (RandAffine, RandBiasField, etc.)")
@@ -1369,20 +1409,19 @@ def test_preprocessing_toggle():
         print("  • Optimized for .nii.gz files")
 
         # Test data discovery
-        try:
-            test_preprocessed = "/data/weidong/fomo_finetune/fomo-task3/preprocessed"
-            test_labels = "/data/weidong/fomo_finetune/fomo-task3/labels"
-            if os.path.exists(test_preprocessed):
-                items = discover_cases_monai(
-                    root_preprocessed=test_preprocessed,
-                    root_labels=test_labels
-                )
-                print(f"  • Discovered {len(items)} cases from {test_preprocessed}")
-        except Exception as e:
-            print(f"  • Data discovery test failed: {e}")
+        test_preprocessed = "/data/weidong/fomo_finetune/fomo-task3/preprocessed"
+        test_labels = "/data/weidong/fomo_finetune/fomo-task3/labels"
+        if os.path.exists(test_preprocessed):
+            items = discover_cases_monai(
+                root_preprocessed=test_preprocessed,
+                root_labels=test_labels
+            )
+            print(f"  • Discovered {len(items)} cases from {test_preprocessed}")
+        else:
+            print(f"  • Test data path not found: {test_preprocessed}")
 
     else:
-        print("✅ Using Yucca preprocessing pipeline")
+        print("Using Yucca preprocessing pipeline")
         print("Features:")
         print("  • preprocess_case_for_training_without_label")
         print("  • Volume-wise Z-score normalization")
