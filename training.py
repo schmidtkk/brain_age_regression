@@ -13,17 +13,15 @@ import lightning as L
 from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping, LearningRateMonitor, Callback
 from lightning.pytorch.loggers import TensorBoardLogger
 from lightning.pytorch.utilities import rank_zero_only
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, List, Tuple, Optional, Any, Union
 import numpy as np
 from pathlib import Path
-from sklearn.model_selection import KFold, StratifiedKFold
-from sklearn.preprocessing import KBinsDiscretizer
-import pandas as pd
+from sklearn.model_selection import KFold
 import json
 import logging
 
 from task3_config import get_task3_config, get_training_hyperparams, normalize_age
-from preprocessing import Task3Dataset, create_data_loader, OLD_TASK3_CONFIG
+from preprocessing import Task3Dataset, create_data_loader
 from model import create_task3_fusion_model, create_model_with_pretrained_weights
 
 # Setup logging
@@ -106,10 +104,10 @@ class TrainingMonitorCallback(Callback):
         # Track best training loss
         if train_loss < self.best_train_loss:
             self.best_train_loss = train_loss
-            logger.info(".2f")
+            logger.info(f"New best training loss: {train_loss:.4f}")
 
         logger.info(
-            f"📊 Epoch {trainer.current_epoch} Training Summary:\n"
+            f"Epoch {trainer.current_epoch} Training Summary:\n"
             f"   train/loss: {train_loss:.4f}, train/mae: {train_mae:.4f}, train/rmse: {train_rmse:.4f}"
         )
 
@@ -134,50 +132,20 @@ class TrainingMonitorCallback(Callback):
         # Track best validation MAE
         if val_mae < self.best_val_mae:
             self.best_val_mae = val_mae
-            logger.info(".2f")
+            logger.info(f"New best validation MAE: {val_mae:.4f}")
 
         logger.info(
-            f"📈 Epoch {trainer.current_epoch} Validation Summary:\n"
+            f"Epoch {trainer.current_epoch} Validation Summary:\n"
             f"   val/loss: {val_loss:.4f}, val/mae: {val_mae:.4f}, val/rmse: {val_rmse:.4f}\n"
             f"   Age Scale: MAE = {val_mae:.1f} years, RMSE = {val_rmse:.1f} years"
         )
 
-    @rank_zero_only
-    def on_train_epoch_end(self, trainer, pl_module):
-        """Log training metrics in required format at the end of each epoch."""
-        current_epoch = trainer.current_epoch
 
-        # Collect metrics from callback_metrics
-        train_loss = trainer.callback_metrics.get('train/loss_epoch', 0)
-        train_mae = trainer.callback_metrics.get('train/mae_epoch', 0)
-        val_loss = trainer.callback_metrics.get('val/loss', 0)
-        val_mae = trainer.callback_metrics.get('val/mae', 0)
-
-        # Get learning rates from optimizer
-        encoder_lr = 0
-        head_lr = 0
-        if trainer.optimizers:
-            optimizer = trainer.optimizers[0]
-            if hasattr(optimizer, 'param_groups'):
-                for group in optimizer.param_groups:
-                    if group.get('name') == 'encoder':
-                        encoder_lr = group['lr']
-                    elif group.get('name') == 'head':
-                        head_lr = group['lr']
-                    else:
-                        # If no names, use first group as head LR
-                        head_lr = group['lr']
-
-        # Log in required format every N epochs
-        if current_epoch % self.log_every_n_epochs == 0:
-            logger.info(f"Epoch: {current_epoch}, train/loss: {train_loss:.4f}, val/loss: {val_loss:.4f}")
-            logger.info(f"train/mae: {train_mae:.4f}, val/mae: {val_mae:.4f}")
-            logger.info(f"Encoder LR: {encoder_lr:.2e}, Head LR: {head_lr:.2e}")
 
     @rank_zero_only
     def on_train_start(self, trainer, pl_module):
         """Log training setup information."""
-        logger.info("🚀 Training started!")
+        logger.info("Training started!")
         logger.info(f"   Model: {pl_module.__class__.__name__}")
         logger.info(f"   Parameters: {sum(p.numel() for p in pl_module.parameters()):,}")
 
@@ -193,7 +161,7 @@ class TrainingMonitorCallback(Callback):
 class CheckpointMetricsCallback(Callback):
     """Custom callback to manage checkpoints and metrics files without subfolders."""
 
-    def __init__(self, checkpoints_dir: str):
+    def __init__(self, checkpoints_dir: Union[str, Path]):
         super().__init__()
         self.checkpoints_dir = Path(checkpoints_dir)
         self.best_mae = float('inf')
@@ -209,7 +177,7 @@ class CheckpointMetricsCallback(Callback):
         latest_path = self.checkpoints_dir / "latest.ckpt"
         trainer.save_checkpoint(latest_path)
 
-        logger.info(f"💾 Latest checkpoint updated: latest.ckpt (Epoch {current_epoch})")
+        logger.info(f"Latest checkpoint updated: latest.ckpt (Epoch {current_epoch})")
 
     @rank_zero_only
     def on_validation_epoch_end(self, trainer, pl_module):
@@ -242,8 +210,8 @@ class CheckpointMetricsCallback(Callback):
             with open(metrics_path, 'w') as f:
                 f.write(metrics_content)
 
-            logger.info(f"🏆 New best MAE: {current_mae:.4f} (Epoch {current_epoch})")
-            logger.info(f"📄 Metrics saved to: {metrics_filename}")
+            logger.info(f"New best MAE: {current_mae:.4f} (Epoch {current_epoch})")
+            logger.info(f"Metrics saved to: {metrics_filename}")
 
         # Clean up old metrics files (keep only the best one)
         self._cleanup_old_metrics()
@@ -266,7 +234,7 @@ class CheckpointMetricsCallback(Callback):
         for old_metrics in metrics_files[1:]:
             try:
                 os.remove(old_metrics)
-                logger.info(f"🗑️  Removed old metrics: {os.path.basename(old_metrics)}")
+                logger.info(f"Removed old metrics: {os.path.basename(old_metrics)}")
             except OSError:
                 pass
 
@@ -283,7 +251,7 @@ class SampleVisualizationCallback(Callback):
     def on_train_start(self, trainer, pl_module):
         """Log training start information."""
         logger.info("=" * 60)
-        logger.info("🚀 TRAINING STARTED")
+        logger.info("TRAINING STARTED")
         logger.info("=" * 60)
         logger.info(f"   Model: {pl_module.__class__.__name__}")
         logger.info(f"   Parameters: {sum(p.numel() for p in pl_module.parameters()):,}")
@@ -304,8 +272,25 @@ class SampleVisualizationCallback(Callback):
             else:
                 vis_file = None
 
-            t1_input = batch["t1"]
-            t2_input = batch["t2"]
+            # Handle single vs dual modality for visualization
+            if "t1" in batch and "t2" in batch:
+                # Dual modality
+                t1_input = batch["t1"]
+                t2_input = batch["t2"]
+                is_single_modality = False
+            elif "t1" in batch:
+                # Single T1 modality
+                t1_input = batch["t1"]
+                t2_input = None
+                is_single_modality = True
+            elif "t2" in batch:
+                # Single T2 modality
+                t1_input = None
+                t2_input = batch["t2"]
+                is_single_modality = True
+            else:
+                raise ValueError(f"Unexpected batch keys: {list(batch.keys())}")
+
             targets = batch["label"]
 
             # Create matplotlib visualization
@@ -314,25 +299,31 @@ class SampleVisualizationCallback(Callback):
 
             # Prepare visualization content
             vis_content = "=" * 60 + "\n"
-            vis_content += "🔍 SAMPLE VISUALIZATION (First Training Batch)\n"
+            vis_content += "SAMPLE VISUALIZATION (First Training Batch)\n"
             vis_content += "=" * 60 + "\n\n"
 
             # T1 information
-            vis_content += "📊 T1 MODALITY:\n"
-            vis_content += f"   Shape: {t1_input.shape}\n"
-            vis_content += f"   Dtype: {t1_input.dtype}\n"
-            vis_content += f"   Value Range: [{t1_input.min().item():.4f}, {t1_input.max().item():.4f}]\n"
-            vis_content += f"   Mean: {t1_input.mean().item():.4f}, Std: {t1_input.std().item():.4f}\n\n"
+            if t1_input is not None:
+                vis_content += "T1 MODALITY:\n"
+                vis_content += f"   Shape: {t1_input.shape}\n"
+                vis_content += f"   Dtype: {t1_input.dtype}\n"
+                vis_content += f"   Value Range: [{t1_input.min().item():.4f}, {t1_input.max().item():.4f}]\n"
+                vis_content += f"   Mean: {t1_input.mean().item():.4f}, Std: {t1_input.std().item():.4f}\n\n"
+            else:
+                vis_content += "T1 MODALITY: Not available (Single T2 modality mode)\n\n"
 
             # T2 information
-            vis_content += "📊 T2 MODALITY:\n"
-            vis_content += f"   Shape: {t2_input.shape}\n"
-            vis_content += f"   Dtype: {t2_input.dtype}\n"
-            vis_content += f"   Value Range: [{t2_input.min().item():.4f}, {t2_input.max().item():.4f}]\n"
-            vis_content += f"   Mean: {t2_input.mean().item():.4f}, Std: {t2_input.std().item():.4f}\n\n"
+            if t2_input is not None:
+                vis_content += "T2 MODALITY:\n"
+                vis_content += f"   Shape: {t2_input.shape}\n"
+                vis_content += f"   Dtype: {t2_input.dtype}\n"
+                vis_content += f"   Value Range: [{t2_input.min().item():.4f}, {t2_input.max().item():.4f}]\n"
+                vis_content += f"   Mean: {t2_input.mean().item():.4f}, Std: {t2_input.std().item():.4f}\n\n"
+            else:
+                vis_content += "T2 MODALITY: Not available (Single T1 modality mode)\n\n"
 
             # Label information
-            vis_content += "🏷️  LABELS:\n"
+            vis_content += "LABELS:\n"
             vis_content += f"   Shape: {targets.shape}\n"
             vis_content += f"   Dtype: {targets.dtype}\n"
             vis_content += f"   Value Range: [{targets.min().item():.4f}, {targets.max().item():.4f}]\n"
@@ -340,7 +331,8 @@ class SampleVisualizationCallback(Callback):
 
             # Batch information
             vis_content += "📦 BATCH INFO:\n"
-            vis_content += f"   Batch Size: {t1_input.shape[0]}\n"
+            batch_size = t1_input.shape[0] if t1_input is not None else t2_input.shape[0]
+            vis_content += f"   Batch Size: {batch_size}\n"
             subject_ids = batch.get('subject_id', ['N/A'])
             if isinstance(subject_ids, list):
                 vis_content += f"   Subject IDs: {subject_ids}\n"
@@ -349,16 +341,16 @@ class SampleVisualizationCallback(Callback):
             vis_content += f"   Format: {batch.get('format', 'N/A')}\n\n"
 
             # Data preprocessing info
-            vis_content += "🔧 PREPROCESSING INFO:\n"
+            vis_content += "PREPROCESSING INFO:\n"
             vis_content += f"   Normalization: Volume-wise Z-score (Yucca pipeline)\n"
             vis_content += f"   Cropping: To nonzero regions\n"
             vis_content += f"   Target Spacing: {getattr(pl_module.model, 'target_spacing', 'Auto')}\n"
             vis_content += f"   Patch Size: {getattr(pl_module.model, 'patch_size', 'Auto')}\n\n"
 
-            vis_content += "📈 YUCCA PIPELINE ANALYSIS:\n"
+            vis_content += "YUCCA PIPELINE ANALYSIS:\n"
             vis_content += f"   Stage 1: Crop to nonzero regions + Volume-wise Z-score normalization\n"
             vis_content += f"   Stage 2: Resize/crop to target patch size [{pl_module.model.patch_size[0]}, {pl_module.model.patch_size[1]}, {pl_module.model.patch_size[2]}]\n"
-            vis_content += f"   Normalization: {OLD_TASK3_CONFIG['norm_op']} (Z-score per volume)\n"
+            vis_content += f"   Normalization: volume_wise_znorm (Z-score per volume)\n"
             vis_content += f"   Original .npy range: [0.0000, 1.0000] (already normalized)\n"
             vis_content += f"   After Stage 1: [-3.0, +3.0] (Z-score normalized, ~99.7% within range)\n"
             vis_content += f"   After Stage 2: [-3.0, +3.0] (same range, resized to target size)\n\n"
@@ -366,65 +358,134 @@ class SampleVisualizationCallback(Callback):
             vis_content += "=" * 60 + "\n"
 
             # Create matplotlib figure
-            fig = plt.figure(figsize=(16, 10))
-            gs = gridspec.GridSpec(3, 4, figure=fig)
+            if is_single_modality:
+                # Single modality visualization
+                fig = plt.figure(figsize=(16, 10))
+                gs = gridspec.GridSpec(2, 4, figure=fig)
 
-            # Plot T1 slices
-            ax1 = fig.add_subplot(gs[0, 0])
-            t1_slice = t1_input[0, 0, :, :, t1_input.shape[-1]//2].cpu().numpy()
-            im1 = ax1.imshow(t1_slice, cmap='gray', vmin=0, vmax=1)
-            ax1.set_title(f'T1 - Slice {t1_input.shape[-1]//2}')
-            ax1.axis('off')
-            plt.colorbar(im1, ax=ax1, shrink=0.8)
+                # Determine which modality to visualize
+                if t1_input is not None:
+                    modality_input = t1_input
+                    modality_name = "T1"
+                    hist_color = 'blue'
+                    slice_cmap = 'Blues'
+                else:
+                    modality_input = t2_input
+                    modality_name = "T2"
+                    hist_color = 'red'
+                    slice_cmap = 'Reds'
 
-            # Plot T2 slices
-            ax2 = fig.add_subplot(gs[0, 1])
-            t2_slice = t2_input[0, 0, :, :, t2_input.shape[-1]//2].cpu().numpy()
-            im2 = ax2.imshow(t2_slice, cmap='gray', vmin=0, vmax=1)
-            ax2.set_title(f'T2 - Slice {t2_input.shape[-1]//2}')
-            ax2.axis('off')
-            plt.colorbar(im2, ax=ax2, shrink=0.8)
+                # Plot main slice
+                ax1 = fig.add_subplot(gs[0, 0])
+                main_slice = modality_input[0, 0, :, :, modality_input.shape[-1]//2].cpu().numpy()
+                im1 = ax1.imshow(main_slice, cmap=slice_cmap, vmin=0, vmax=1)
+                ax1.set_title(f'{modality_name} - Slice {modality_input.shape[-1]//2}')
+                ax1.axis('off')
+                plt.colorbar(im1, ax=ax1, shrink=0.8)
 
-            # Plot T1 histogram
-            ax3 = fig.add_subplot(gs[0, 2])
-            ax3.hist(t1_input[0, 0].cpu().numpy().flatten(), bins=50, alpha=0.7, color='blue', density=True)
-            ax3.set_title('T1 Intensity Distribution')
-            ax3.set_xlabel('Intensity')
-            ax3.set_ylabel('Density')
-            ax3.grid(True, alpha=0.3)
+                # Plot histogram
+                ax2 = fig.add_subplot(gs[0, 1])
+                modality_cpu = modality_input[0, 0].cpu().numpy().flatten()
+                ax2.hist(modality_cpu, bins=50, alpha=0.7, color=hist_color, density=True)
+                ax2.set_title(f'{modality_name} Intensity Distribution')
+                ax2.set_xlabel('Intensity')
+                ax2.set_ylabel('Density')
+                ax2.grid(True, alpha=0.3)
 
-            # Plot T2 histogram
-            ax4 = fig.add_subplot(gs[0, 3])
-            ax4.hist(t2_input[0, 0].cpu().numpy().flatten(), bins=50, alpha=0.7, color='red', density=True)
-            ax4.set_title('T2 Intensity Distribution')
-            ax4.set_xlabel('Intensity')
-            ax4.set_ylabel('Density')
-            ax4.grid(True, alpha=0.3)
+                # Plot age distribution
+                ax3 = fig.add_subplot(gs[0, 2])
+                targets_cpu = targets.cpu().numpy()
+                ax3.hist(targets_cpu, bins=20, alpha=0.7, color='green', density=True)
+                ax3.set_title('Age Distribution (Normalized)')
+                ax3.set_xlabel('Normalized Age')
+                ax3.set_ylabel('Density')
+                ax3.grid(True, alpha=0.3)
 
-            # Plot middle slices for all modalities
-            middle_slice = t1_input.shape[-1] // 2
-            for i in range(min(4, t1_input.shape[-1])):  # Show up to 4 slices
-                slice_idx = max(0, min(t1_input.shape[-1]-1, middle_slice - 2 + i))
+                # Plot sample predictions vs targets (dummy plot for now)
+                ax4 = fig.add_subplot(gs[0, 3])
+                targets_sample = targets_cpu[:10]
+                ax4.scatter(targets_sample, targets_sample, alpha=0.6, color='purple')
+                ax4.plot([targets_cpu.min(), targets_cpu.max()], [targets_cpu.min(), targets_cpu.max()], 'r--', alpha=0.8)
+                ax4.set_title('Sample Targets vs Targets\n(Perfect correlation line)')
+                ax4.set_xlabel('Target Age')
+                ax4.set_ylabel('Target Age')
+                ax4.grid(True, alpha=0.3)
 
-                # T1 slice
-                ax = fig.add_subplot(gs[1, i])
-                t1_data = t1_input[0, 0, :, :, slice_idx].cpu().numpy()
-                ax.imshow(t1_data, cmap='gray', vmin=0, vmax=1)
-                ax.set_title(f'T1 Slice {slice_idx}')
-                ax.axis('off')
+                # Plot multiple slices (fit within grid constraints)
+                middle_slice = modality_input.shape[-1] // 2
+                num_slices = min(4, modality_input.shape[-1])  # Limit to 4 slices to fit grid
+                for i in range(num_slices):
+                    slice_idx = max(0, min(modality_input.shape[-1]-1, middle_slice - 2 + i))
+                    ax = fig.add_subplot(gs[1, i])
+                    slice_data = modality_input[0, 0, :, :, slice_idx].cpu().numpy()
+                    ax.imshow(slice_data, cmap=slice_cmap, vmin=0, vmax=1)
+                    ax.set_title(f'{modality_name} Slice {slice_idx}')
+                    ax.axis('off')
 
-            # Plot different slices for T2
-            for i in range(min(4, t2_input.shape[-1])):
-                slice_idx = max(0, min(t2_input.shape[-1]-1, middle_slice - 2 + i))
+                plt.tight_layout()
 
-                # T2 slice
-                ax = fig.add_subplot(gs[2, i])
-                t2_data = t2_input[0, 0, :, :, slice_idx].cpu().numpy()
-                ax.imshow(t2_data, cmap='gray', vmin=0, vmax=1)
-                ax.set_title(f'T2 Slice {slice_idx}')
-                ax.axis('off')
+            else:
+                fig = plt.figure(figsize=(16, 10))
+                gs = gridspec.GridSpec(3, 4, figure=fig)
 
-            plt.tight_layout()
+                # Plot T1 slices
+                ax1 = fig.add_subplot(gs[0, 0])
+                t1_slice = t1_input[0, 0, :, :, t1_input.shape[-1]//2].cpu().numpy()
+                im1 = ax1.imshow(t1_slice, cmap='gray', vmin=0, vmax=1)
+                ax1.set_title(f'T1 - Slice {t1_input.shape[-1]//2}')
+                ax1.axis('off')
+                plt.colorbar(im1, ax=ax1, shrink=0.8)
+
+                # Plot T2 slices
+                ax2 = fig.add_subplot(gs[0, 1])
+                t2_slice = t2_input[0, 0, :, :, t2_input.shape[-1]//2].cpu().numpy()
+                im2 = ax2.imshow(t2_slice, cmap='gray', vmin=0, vmax=1)
+                ax2.set_title(f'T2 - Slice {t2_input.shape[-1]//2}')
+                ax2.axis('off')
+                plt.colorbar(im2, ax=ax2, shrink=0.8)
+
+                # Plot T1 histogram
+                ax3 = fig.add_subplot(gs[0, 2])
+                t1_cpu = t1_input[0, 0].cpu().numpy().flatten()
+                ax3.hist(t1_cpu, bins=50, alpha=0.7, color='blue', density=True)
+                ax3.set_title('T1 Intensity Distribution')
+                ax3.set_xlabel('Intensity')
+                ax3.set_ylabel('Density')
+                ax3.grid(True, alpha=0.3)
+
+                # Plot T2 histogram
+                ax4 = fig.add_subplot(gs[0, 3])
+                t2_cpu = t2_input[0, 0].cpu().numpy().flatten()
+                ax4.hist(t2_cpu, bins=50, alpha=0.7, color='red', density=True)
+                ax4.set_title('T2 Intensity Distribution')
+                ax4.set_xlabel('Intensity')
+                ax4.set_ylabel('Density')
+                ax4.grid(True, alpha=0.3)
+
+                # Plot middle slices for all modalities
+                middle_slice = t1_input.shape[-1] // 2
+                for i in range(min(4, t1_input.shape[-1])):  # Show up to 4 slices
+                    slice_idx = max(0, min(t1_input.shape[-1]-1, middle_slice - 2 + i))
+
+                    # T1 slice
+                    ax = fig.add_subplot(gs[1, i])
+                    t1_data = t1_input[0, 0, :, :, slice_idx].cpu().numpy()
+                    ax.imshow(t1_data, cmap='gray', vmin=0, vmax=1)
+                    ax.set_title(f'T1 Slice {slice_idx}')
+                    ax.axis('off')
+
+                # Plot different slices for T2
+                for i in range(min(4, t2_input.shape[-1])):
+                    slice_idx = max(0, min(t2_input.shape[-1]-1, middle_slice - 2 + i))
+
+                    # T2 slice
+                    ax = fig.add_subplot(gs[2, i])
+                    t2_data = t2_input[0, 0, :, :, slice_idx].cpu().numpy()
+                    ax.imshow(t2_data, cmap='gray', vmin=0, vmax=1)
+                    ax.set_title(f'T2 Slice {slice_idx}')
+                    ax.axis('off')
+
+                plt.tight_layout()
 
             # Save visualization if vis directory exists
             if vis_file:
@@ -432,24 +493,35 @@ class SampleVisualizationCallback(Callback):
                 with open(vis_file, 'w') as f:
                     f.write(vis_content)
 
-                # Save matplotlib figure
-                vis_image_file = vis_file.parent / "sample_visualization.png"
-                fig.savefig(vis_image_file, dpi=150, bbox_inches='tight')
-                plt.close(fig)
+                # Save matplotlib figure (only if it exists)
+                if fig is not None:
+                    vis_image_file = vis_file.parent / "sample_visualization.png"
+                    fig.savefig(vis_image_file, dpi=150, bbox_inches='tight')
+                    plt.close(fig)
+                    logger.info(f"Sample plots saved to: {vis_image_file}")
+                else:
+                    logger.info("Matplotlib visualization skipped for single modality")
 
-                logger.info(f"💾 Sample visualization saved to: {vis_file}")
-                logger.info(f"📊 Sample plots saved to: {vis_image_file}")
-            else:
+                logger.info(f"Sample visualization saved to: {vis_file}")
+            elif fig is not None:
                 plt.close(fig)
 
             # Log to console
-            logger.info("🔍 SAMPLE VISUALIZATION (First Training Batch)")
+            logger.info("SAMPLE VISUALIZATION (First Training Batch)")
             logger.info("-" * 50)
-            logger.info(f"T1 Shape: {t1_input.shape}, T2 Shape: {t2_input.shape}")
-            logger.info(f"Labels Shape: {targets.shape}, Batch Size: {t1_input.shape[0]}")
+            if t1_input is not None and t2_input is not None:
+                logger.info(f"T1 Shape: {t1_input.shape}, T2 Shape: {t2_input.shape}")
+            elif t1_input is not None:
+                logger.info(f"T1 Shape: {t1_input.shape}")
+            elif t2_input is not None:
+                logger.info(f"T2 Shape: {t2_input.shape}")
+            else:
+                logger.info("No modality data available for visualization")
+            batch_size = t1_input.shape[0] if t1_input is not None else t2_input.shape[0]
+            logger.info(f"Labels Shape: {targets.shape}, Batch Size: {batch_size}")
             logger.info(f"Subject IDs: {batch.get('subject_id', 'N/A')}")
-            logger.info(f"📝 Value Range: [0, 1] (original .npy already normalized)")
-            logger.info(f"📊 Yucca Pipeline: Stage 1 (crop+znorm) -> [-3,3], Stage 2 (resize) -> [-3,3]")
+            logger.info(f"Value Range: [0, 1] (original .npy already normalized)")
+            logger.info(f"Yucca Pipeline: Stage 1 (crop+znorm) -> [-3,3], Stage 2 (resize) -> [-3,3]")
 
             self.sample_logged = True
 
@@ -476,7 +548,7 @@ class AgeNormalizationCallback(Callback):
             pred_std = predictions.std().item()
 
             logger.info(
-                f"🎯 Age Normalization Check (Batch {batch_idx}):\n"
+                f"Age Normalization Check (Batch {batch_idx}):\n"
                 f"   Targets - Mean: {target_mean:.4f}, Std: {target_std:.4f}\n"
                 f"   Predictions - Mean: {pred_mean:.4f}, Std: {pred_std:.4f}"
             )
@@ -484,9 +556,9 @@ class AgeNormalizationCallback(Callback):
             # Check if targets are properly normalized (should be ~0 mean, ~1 std)
             # Allow for some variance in the dataset
             if abs(target_mean) > 0.8 or abs(target_std - 1.0) > 0.8:
-                logger.warning("⚠️  Targets may not be properly normalized! Check preprocessing.")
+                logger.warning("Targets may not be properly normalized! Check preprocessing.")
             else:
-                logger.info("✅ Age normalization looks correct")
+                logger.info("Age normalization looks correct")
 
 
 class TrainingMetricsPlotCallback(Callback):
@@ -668,7 +740,7 @@ class TrainingMetricsPlotCallback(Callback):
         self.plt.savefig(plot_path, dpi=300, bbox_inches='tight')
         self.plt.close(fig)
 
-        logger.info(f"📊 Training metrics plot updated: {plot_path}")
+        logger.info(f"Training metrics plot updated: {plot_path}")
 
 
 class Task3LightningModule(L.LightningModule):
@@ -694,13 +766,15 @@ class Task3LightningModule(L.LightningModule):
             pretrained_paths = self._get_pretrained_paths()
             if pretrained_paths:
                 logger.info("🔄 Loading pretrained weights for T1/T2 modalities...")
-                self.model = create_model_with_pretrained_weights()
+                # Create model first
+                self.model = create_task3_fusion_model(config)
+                # Then load our custom weights with key matching counter
                 self._load_modality_weights(pretrained_paths)
             else:
-                logger.info("ℹ️  No pretrained weights found, using random initialization")
+                logger.info("No pretrained weights found, using random initialization")
                 self.model = create_task3_fusion_model(config)
         else:
-            logger.info("ℹ️  Skipping pretrained weights, using random initialization")
+            logger.info("Skipping pretrained weights, using random initialization")
             self.model = create_task3_fusion_model(config)
 
         # Initialize loss functions
@@ -716,28 +790,61 @@ class Task3LightningModule(L.LightningModule):
 
     def _get_pretrained_paths(self) -> Dict[str, str]:
         """Get paths to pretrained T1 and T2 checkpoints."""
-        ckpt_dir = Path("../../ckpt")  # Relative to task3 directory
         pretrained_paths = {}
 
-        # Look for T1 and T2 checkpoints
-        t1_ckpt = ckpt_dir / "t1.ckpt"
-        t2_ckpt = ckpt_dir / "t2.ckpt"
+        # Use paths from config if available
+        if hasattr(self, 'config') and 'pretrained_ckpt_paths' in self.config:
+            ckpt_paths = self.config['pretrained_ckpt_paths']
+            for modality, path in ckpt_paths.items():
+                if path and os.path.exists(path):
+                    pretrained_paths[modality] = path
+        else:
+            # Fallback to environment variable or default relative path
+            ckpt_dir = Path(os.environ.get("CKPT_DIR", "../../ckpt"))
 
-        if t1_ckpt.exists():
-            pretrained_paths['t1'] = str(t1_ckpt)
-        if t2_ckpt.exists():
-            pretrained_paths['t2'] = str(t2_ckpt)
+            # Look for T1 and T2 checkpoints
+            t1_ckpt = ckpt_dir / "t1.ckpt"
+            t2_ckpt = ckpt_dir / "t2.ckpt"
+
+            if t1_ckpt.exists():
+                pretrained_paths['t1'] = str(t1_ckpt)
+            if t2_ckpt.exists():
+                pretrained_paths['t2'] = str(t2_ckpt)
 
         return pretrained_paths
 
     def _load_modality_weights(self, pretrained_paths: Dict[str, str]):
         """Load pretrained weights for specific modalities."""
-        # This is a simplified implementation - in practice you'd need to
-        # map the modality-specific weights to the fusion model architecture
-        for modality, ckpt_path in pretrained_paths.items():
+        loaded_modalities = []
+        failed_modalities = []
+
+        # Determine which modalities to load based on model configuration
+        modalities_to_load = []
+        if self.model.use_single_modality:
+            # Single modality mode - only load the specified modality
+            modalities_to_load = [self.model.single_modality.lower()]
+            logger.info(f"   📍 Single modality mode: {self.model.single_modality}")
+        else:
+            # Dual modality mode - load both modalities
+            modalities_to_load = ["t1", "t2"]
+            logger.info("   📍 Dual modality mode: T1 + T2")
+
+        for modality in modalities_to_load:
+            if modality not in pretrained_paths:
+                logger.warning(f"   No checkpoint path provided for {modality.upper()}")
+                failed_modalities.append(modality)
+                continue
+
+            ckpt_path = pretrained_paths[modality]
+            if not ckpt_path or not os.path.exists(ckpt_path):
+                logger.warning(f"   {modality.upper()} checkpoint not found: {ckpt_path}")
+                failed_modalities.append(modality)
+                continue
+
             logger.info(f"   Loading {modality.upper()} weights from: {ckpt_path}")
 
             try:
+                # Load full checkpoint (not just weights_only)
                 checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=False)
 
                 if "state_dict" in checkpoint:
@@ -745,16 +852,166 @@ class Task3LightningModule(L.LightningModule):
                 else:
                     state_dict = checkpoint
 
-                # For now, just log that we would load the weights
-                # In a full implementation, you'd need to carefully map
-                # modality-specific weights to the fusion model
-                logger.info(f"   ✅ {modality.upper()} weights available ({len(state_dict)} parameters)")
+                # Count actual tensor parameters
+                tensor_params = [k for k, v in state_dict.items() if isinstance(v, torch.Tensor)]
+                total_params = sum(v.numel() for v in state_dict.values() if isinstance(v, torch.Tensor))
+
+                logger.info(f"   ✅ {modality.upper()} weights: {len(tensor_params)} tensors, {total_params:,} parameters")
+
+                # Load weights into the appropriate encoder
+                if self.model.use_single_modality:
+                    # Single modality - load into the corresponding encoder
+                    if modality == "t2" and self.model.t2_encoder is not None:
+                        self._load_encoder_weights(self.model.t2_encoder, state_dict, "T2")
+                        loaded_modalities.append("t2")
+                    elif modality == "t1" and self.model.t1_encoder is not None:
+                        self._load_encoder_weights(self.model.t1_encoder, state_dict, "T1")
+                        loaded_modalities.append("t1")
+                    else:
+                        logger.warning(f"   No {modality.upper()} encoder available in single modality mode")
+                        failed_modalities.append(modality)
+                else:
+                    # Dual modality - load into corresponding encoders
+                    if modality == "t2" and self.model.t2_encoder is not None:
+                        self._load_encoder_weights(self.model.t2_encoder, state_dict, "T2")
+                        loaded_modalities.append("t2")
+                    elif modality == "t1" and self.model.t1_encoder is not None:
+                        self._load_encoder_weights(self.model.t1_encoder, state_dict, "T1")
+                        loaded_modalities.append("t1")
+                    else:
+                        logger.warning(f"   No {modality.upper()} encoder available in dual modality mode")
+                        failed_modalities.append(modality)
 
             except Exception as e:
-                logger.warning(f"   ❌ Failed to load {modality.upper()} weights: {e}")
+                logger.error(f"   ❌ Failed to load {modality.upper()} weights: {e}")
+                failed_modalities.append(modality)
+
+        if loaded_modalities:
+            logger.info(f"✅ Successfully loaded weights for: {', '.join([m.upper() for m in loaded_modalities])}")
+
+        if failed_modalities:
+            logger.warning(f"Failed to load weights for: {', '.join([m.upper() for m in failed_modalities])}")
 
         logger.info("✅ Task3LightningModule initialized")
         logger.info(f"   Model parameters: {sum(p.numel() for p in self.model.parameters()):,}")
+
+    def _load_encoder_weights(self, encoder, state_dict, modality_name):
+        """Load weights into a specific encoder with comprehensive Yucca checkpoint mapping."""
+        try:
+            # Get original encoder parameters for comparison
+            original_encoder_keys = set(encoder.state_dict().keys())
+
+            # Filter checkpoint to only include encoder parameters and add encoder prefix
+            encoder_state_dict = {}
+            checkpoint_encoder_keys = []
+
+            for key, value in state_dict.items():
+                if key.startswith('model.encoder.'):
+                    # Remove the 'model.encoder.' prefix and add 'encoder.' prefix to match our UNetXLEncoder structure
+                    local_key = key.replace('model.encoder.', 'encoder.', 1)
+                    encoder_state_dict[local_key] = value
+                    checkpoint_encoder_keys.append(local_key)
+
+            checkpoint_encoder_keys = set(checkpoint_encoder_keys)
+
+            # Load the filtered weights with strict=False to handle BatchNorm differences
+            missing_keys, unexpected_keys = encoder.load_state_dict(encoder_state_dict, strict=False)
+
+
+
+            # Filter out BatchNorm running stats from missing keys (these are expected to be missing)
+            batch_norm_stats = {'running_mean', 'running_var', 'num_batches_tracked'}
+            filtered_missing_keys = []
+            for key in missing_keys:
+                # Only consider it missing if it's not a BatchNorm running stat
+                parts = key.split('.')
+                if len(parts) >= 3 and parts[-1] in batch_norm_stats:
+                    # This is a BatchNorm running stat, expected to be missing
+                    continue
+                filtered_missing_keys.append(key)
+
+            # Calculate matching statistics correctly
+            # missing_keys are keys in our model but NOT in checkpoint
+            # unexpected_keys are keys in checkpoint but NOT in our model (should be 0)
+            total_original = len(original_encoder_keys)
+            total_checkpoint = len(checkpoint_encoder_keys)
+            total_missing = len(filtered_missing_keys)  # Keys missing from checkpoint (excluding BN stats)
+            total_unexpected = len(unexpected_keys)  # Keys in checkpoint but not in our model
+            total_matched = total_checkpoint - total_unexpected  # Successfully loaded keys
+
+            # Log detailed statistics
+            logger.info(f"   {modality_name} encoder key matching statistics:")
+            logger.info(f"      Original encoder keys: {total_original}")
+            logger.info(f"      Checkpoint encoder keys: {total_checkpoint}")
+            logger.info(f"      Matched keys: {total_matched}")
+            logger.info(f"      Missing keys (excluding BN stats): {total_missing}")
+            logger.info(f"      Unexpected keys: {total_unexpected}")
+            logger.info(f"      BatchNorm stats: {len(missing_keys) - len(filtered_missing_keys)} (expected missing)")
+
+            # Show match percentage
+            if total_checkpoint > 0:
+                match_percentage = (total_matched / total_checkpoint) * 100
+                logger.info(f"      Match rate: {match_percentage:.1f}%")
+
+            # Show key mapping examples
+            if checkpoint_encoder_keys and len(list(checkpoint_encoder_keys)) <= 5:
+                logger.info("      Key mappings (first 5):")
+                for i, key in enumerate(sorted(checkpoint_encoder_keys)):
+                    if i >= 5:
+                        break
+                    logger.info(f"         model.encoder.{key} → {key}")
+
+            # Show unexpected missing keys (not BatchNorm stats)
+            if filtered_missing_keys and len(filtered_missing_keys) <= 3:
+                logger.warning("      Missing keys (critical):")
+                for key in filtered_missing_keys[:3]:
+                    logger.warning(f"         {key}")
+                if len(filtered_missing_keys) > 3:
+                    logger.warning(f"         ... and {len(filtered_missing_keys) - 3} more")
+
+            if total_missing == 0:
+                logger.info(f"   {modality_name} encoder weights loaded perfectly!")
+            else:
+                logger.info(f"   {modality_name} encoder weights loaded with {total_missing} missing keys")
+
+        except Exception as e:
+            logger.error(f"   Failed to load {modality_name} encoder weights: {e}")
+            raise
+
+
+
+    def _debug_tensor_info(self, batch: Dict[str, torch.Tensor], phase: str):
+        """Debug tensor shapes and value ranges."""
+        logger.info(f"🔍 {phase} Tensor Information:")
+
+        # Check available modalities in batch
+        available_modalities = []
+        if "t1" in batch:
+            available_modalities.append("T1")
+            t1_tensor = batch["t1"]
+            logger.info(f"   T1: shape={t1_tensor.shape}, dtype={t1_tensor.dtype}")
+            logger.info(f"       range=[{t1_tensor.min().item():.4f}, {t1_tensor.max().item():.4f}]")
+            logger.info(f"       mean={t1_tensor.mean().item():.4f}, std={t1_tensor.std().item():.4f}")
+
+        if "t2" in batch:
+            available_modalities.append("T2")
+            t2_tensor = batch["t2"]
+            logger.info(f"   T2: shape={t2_tensor.shape}, dtype={t2_tensor.dtype}")
+            logger.info(f"       range=[{t2_tensor.min().item():.4f}, {t2_tensor.max().item():.4f}]")
+            logger.info(f"       mean={t2_tensor.mean().item():.4f}, std={t2_tensor.std().item():.4f}")
+
+        if "age" in batch:
+            age_tensor = batch["label"]
+            logger.info(f"   Age: shape={age_tensor.shape}, dtype={age_tensor.dtype}")
+            logger.info(f"       range=[{age_tensor.min().item():.4f}, {age_tensor.max().item():.4f}]")
+            logger.info(f"       mean={age_tensor.mean().item():.4f}, std={age_tensor.std().item():.4f}")
+
+        logger.info(f"   Available modalities: {', '.join(available_modalities)}")
+        logger.info(f"   Model single modality: {getattr(self.model, 'use_single_modality', False)}")
+        if hasattr(self.model, 'single_modality'):
+            logger.info(f"   Model single modality type: {self.model.single_modality}")
+        logger.info(f"   Model fusion enabled: {self.model.fusion is not None}")
+        logger.info("=" * 50)
 
     def forward(self, t1: torch.Tensor = None, t2: torch.Tensor = None) -> torch.Tensor:
         """Forward pass through the model."""
@@ -762,6 +1019,10 @@ class Task3LightningModule(L.LightningModule):
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
         """Training step."""
+        # Debug: Log tensor shapes and value ranges
+        if batch_idx == 0 and self.current_epoch == 0:
+            self._debug_tensor_info(batch, "Training")
+
         # Handle single vs dual modality
         if self.model.use_single_modality:
             if self.model.single_modality == "T2":
@@ -794,6 +1055,10 @@ class Task3LightningModule(L.LightningModule):
 
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> Dict[str, float]:
         """Validation step."""
+        # Debug: Log tensor shapes and value ranges (only once per epoch)
+        if batch_idx == 0:
+            self._debug_tensor_info(batch, "Validation")
+
         # Handle single vs dual modality
         if self.model.use_single_modality:
             if self.model.single_modality == "T2":
@@ -802,6 +1067,8 @@ class Task3LightningModule(L.LightningModule):
             elif self.model.single_modality == "T1":
                 modality_input = batch["t1"]
                 predictions = self.forward(t1=modality_input).squeeze()
+            else:
+                raise ValueError(f"Unknown single modality: {self.model.single_modality}")
         else:
             t1_input = batch["t1"]
             t2_input = batch["t2"]
@@ -809,7 +1076,10 @@ class Task3LightningModule(L.LightningModule):
 
         targets = batch["label"].squeeze()
 
-        # Denormalize predictions and targets
+        # Compute loss on normalized values (same as training step)
+        loss = self.mae_loss(predictions, targets)
+
+        # Denormalize predictions and targets for metrics
         predictions_denorm = predictions * self.age_std + self.age_mean
         targets_denorm = targets * self.age_std + self.age_mean
 
@@ -818,7 +1088,8 @@ class Task3LightningModule(L.LightningModule):
         mse = F.mse_loss(predictions_denorm, targets_denorm).item()
         rmse = np.sqrt(mse)
 
-        # Log metrics
+        # Log metrics (including the missing validation loss!)
+        self.log('val/loss', loss.item(), prog_bar=True)
         self.log('val/mae', mae, prog_bar=True)
         self.log('val/rmse', rmse, prog_bar=True)
 
@@ -939,12 +1210,20 @@ def create_kfold_split(
     ages = []
 
     for subject in subjects:
-        subject_ids.append(subject["subject_id"])
         # Load age from label file
         label_path = subject["label_path"]
-        with open(label_path, 'r') as f:
-            age = float(f.read().strip())
-            ages.append(age)
+        try:
+            with open(label_path, 'r') as f:
+                content = f.read().strip()
+                if not content:  # Empty file
+                    logger.warning(f"Skipping subject {subject['subject_id']}: empty label file")
+                    continue
+                age = float(content)
+                ages.append(age)
+                subject_ids.append(subject["subject_id"])
+        except (ValueError, FileNotFoundError) as e:
+            logger.warning(f"Skipping subject {subject['subject_id']}: invalid label file ({e})")
+            continue
 
     # Handle special cases
     if k_folds == 1:
@@ -999,7 +1278,7 @@ def train_single_fold(
     Returns:
         Dictionary with fold results
     """
-    logger.info(f"🚀 Training fold {fold_idx + 1}")
+    logger.info(f"Training fold {fold_idx + 1}")
 
     # Create fold-specific output directory
     fold_dir = Path(output_dir) / f"fold_{fold_idx + 1}"
@@ -1016,15 +1295,17 @@ def train_single_fold(
         batch_size=2,
         num_workers=4,
         split="train",
-        shuffle=True
+        shuffle=True,
+        config=config
     )
 
     val_loader = create_data_loader(
         data_root=data_root,
         batch_size=2,
         num_workers=4,
-        split="train",  # Using train split for now
-        shuffle=False
+        split="val",  # Using val split
+        shuffle=False,
+        config=config
     )
 
     # Create model
@@ -1037,17 +1318,20 @@ def train_single_fold(
     # Setup callbacks
     callbacks = [
         CheckpointMetricsCallback(checkpoints_dir),  # Custom checkpoint and metrics management
-        EarlyStopping(
-            monitor="val/mae",
-            patience=15,
-            mode="min"
-        ),
         LearningRateMonitor(logging_interval="epoch"),
         TrainingMonitorCallback(log_every_n_epochs=config.get("log_every_n_epochs", 1) if config else 1),  # Custom training monitoring
         SampleVisualizationCallback(fold_dir),  # Debug tool for sample visualization
         AgeNormalizationCallback(),  # Age normalization monitoring
         TrainingMetricsPlotCallback(plot_dir=fold_dir / "plots", plot_every_n_epochs=config.get("plot_every_n_epochs", 1), smooth_window=10)  # Add plotting callback
     ]
+
+    # Add early stopping if enabled
+    if config.get("early_stopping", False):
+        callbacks.append(EarlyStopping(
+            monitor=config.get("early_stopping_monitor", "val/mae"),
+            patience=config.get("early_stopping_patience", 15),
+            mode=config.get("early_stopping_mode", "min")
+        ))
 
     # Setup file logging to training_log.txt
     log_file = fold_dir / "training_log.txt"
@@ -1118,7 +1402,7 @@ def train_kfold_cv(
     Returns:
         Dictionary with cross-validation results
     """
-    logger.info("🧠 Task 3 - K-Fold Cross-Validation Training")
+    logger.info("Task 3 - K-Fold Cross-Validation Training")
     logger.info("=" * 60)
 
     # Create output directory
@@ -1126,7 +1410,7 @@ def train_kfold_cv(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Create k-fold splits
-    logger.info(f"📊 Creating {k_folds}-fold splits...")
+    logger.info(f"Creating {k_folds}-fold splits...")
     fold_splits = create_kfold_split(data_root, k_folds, random_seed)
 
     fold_results = []
@@ -1186,14 +1470,14 @@ def train_kfold_cv(
 
 if __name__ == "__main__":
     # Example usage
-    print("🧠 Task 3 Training Module")
+    logger.info("Task 3 Training Module")
 
     # Load configuration
     config = get_task3_config()
-    print("✅ Configuration loaded")
-    print(f"   K-folds: {config['k_folds']}")
-    print(f"   Batch size: {config['batch_size']}")
-    print(f"   Epochs: {config['epochs']}")
+    logger.info("Configuration loaded")
+    logger.info(f"   K-folds: {config['k_folds']}")
+    logger.info(f"   Batch size: {config['batch_size']}")
+    logger.info(f"   Epochs: {config['epochs']}")
 
-    print("✅ Training module ready!")
-    print("   Use train_kfold_cv() to start training")
+    logger.info("Training module ready!")
+    logger.info("   Use train_kfold_cv() to start training")

@@ -1,7 +1,8 @@
 """
-Task 3 Model - Compact Fusion Architecture
+Task 3 Model - Yucca UNet Integration
 
-Consolidated model implementation for Task 3 (Brain Age Regression) with T1/T2 modalities.
+Integrated Yucca UNet blocks and layers for Task 3 (Brain Age Regression).
+Uses original Yucca architecture with T1/T2 modalities.
 Includes UNet-XL encoders, attention fusion, and regression head.
 """
 
@@ -9,11 +10,9 @@ import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, Literal
 import logging
-
 import sys
-import os
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from task3_config import get_task3_config, get_model_hyperparams
@@ -23,126 +22,327 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-# =============================================================================
-# UNet-XL Encoder Block
-# =============================================================================
+# Original Yucca Blocks and Layers Integration
 
-class UNetEncoderBlock(nn.Module):
-    """Basic encoder block for UNet-XL."""
+class ConvDropoutNormNonlin(nn.Module):
+    """
+    Original Yucca ConvDropoutNormNonlin block - 3D Convolutional layers
+    """
 
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3, stride: int = 1):
+    def __init__(
+        self,
+        input_channels,
+        output_channels,
+        conv_op=nn.Conv3d,
+        conv_kwargs={
+            "kernel_size": 3,
+            "stride": 1,
+            "padding": 1,
+            "dilation": 1,
+            "bias": True,
+        },
+        norm_op=nn.BatchNorm3d,
+        norm_op_kwargs={"eps": 1e-5, "affine": True, "momentum": 0.1},
+        dropout_op=nn.Dropout3d,
+        dropout_op_kwargs={"p": 0.0, "inplace": True},
+        nonlin=nn.LeakyReLU,
+        nonlin_kwargs={"negative_slope": 1e-2, "inplace": True},
+    ):
         super().__init__()
-        self.conv1 = nn.Conv3d(in_channels, out_channels, kernel_size, stride=stride, padding=kernel_size//2)
-        self.conv2 = nn.Conv3d(out_channels, out_channels, kernel_size, padding=kernel_size//2)
-        self.bn1 = nn.BatchNorm3d(out_channels)
-        self.bn2 = nn.BatchNorm3d(out_channels)
-        self.dropout = nn.Dropout3d(0.1)
 
-        # Residual connection if channels match
-        self.has_residual = in_channels == out_channels and stride == 1
-        if not self.has_residual:
-            self.residual_conv = nn.Conv3d(in_channels, out_channels, 1, stride=stride)
+        self.nonlin_kwargs = nonlin_kwargs
+        self.nonlin = nonlin
+        self.dropout_op = dropout_op
+        self.dropout_op_kwargs = dropout_op_kwargs
+        self.norm_op_kwargs = norm_op_kwargs
+        self.conv_kwargs = conv_kwargs
+        self.conv_op = conv_op
+        self.norm_op = norm_op
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        residual = x
+        self.conv = self.conv_op(input_channels, output_channels, **self.conv_kwargs)
 
-        out = self.conv1(x)
-        out = self.bn1(out)
-        out = F.relu(out)
-
-        out = self.conv2(out)
-        out = self.bn2(out)
-
-        if self.has_residual:
-            out = out + residual
+        if self.dropout_op is not None and self.dropout_op_kwargs["p"] is not None and self.dropout_op_kwargs["p"] > 0:
+            self.dropout = self.dropout_op(**self.dropout_op_kwargs)
         else:
-            out = out + self.residual_conv(residual)
+            self.dropout = None
+        self.norm = self.norm_op(output_channels, **self.norm_op_kwargs)
+        self.activation = self.nonlin(**self.nonlin_kwargs)
 
-        out = F.relu(out)
-        out = self.dropout(out)
+    def forward(self, x):
+        x = self.conv(x)
+        if self.dropout is not None:
+            x = self.dropout(x)
+        return self.activation(self.norm(x))
 
-        return out
 
+class DoubleConvDropoutNormNonlin(nn.Module):
+    """
+    Original Yucca DoubleConvDropoutNormNonlin block - Two consecutive conv blocks
+    """
 
-class UNetDecoderBlock(nn.Module):
-    """Basic decoder block for UNet-XL."""
-
-    def __init__(self, in_channels: int, out_channels: int, kernel_size: int = 3):
+    def __init__(
+        self,
+        input_channels,
+        output_channels,
+        conv_op=nn.Conv3d,
+        conv_kwargs={
+            "kernel_size": 3,
+            "stride": 1,
+            "padding": 1,
+            "dilation": 1,
+            "bias": True,
+        },
+        norm_op=nn.BatchNorm3d,
+        norm_op_kwargs={"eps": 1e-5, "affine": True, "momentum": 0.1},
+        dropout_op=nn.Dropout3d,
+        dropout_op_kwargs={"p": 0.0, "inplace": True},
+        nonlin=nn.LeakyReLU,
+        nonlin_kwargs={"negative_slope": 1e-2, "inplace": True},
+    ):
         super().__init__()
-        self.upconv = nn.ConvTranspose3d(in_channels, out_channels, 2, stride=2)
-        self.conv1 = nn.Conv3d(in_channels, out_channels, kernel_size, padding=kernel_size//2)
-        self.conv2 = nn.Conv3d(out_channels, out_channels, kernel_size, padding=kernel_size//2)
-        self.bn1 = nn.BatchNorm3d(out_channels)
-        self.bn2 = nn.BatchNorm3d(out_channels)
-        self.dropout = nn.Dropout3d(0.1)
 
-    def forward(self, x: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
-        x = self.upconv(x)
+        self.nonlin_kwargs = nonlin_kwargs
+        self.nonlin = nonlin
+        self.dropout_op = dropout_op
+        self.dropout_op_kwargs = dropout_op_kwargs
+        self.norm_op_kwargs = norm_op_kwargs
+        self.conv_kwargs = conv_kwargs
+        self.conv_op = conv_op
+        self.norm_op = norm_op
 
-        # Concatenate with skip connection
-        x = torch.cat([x, skip], dim=1)
+        self.conv1 = ConvDropoutNormNonlin(
+            input_channels,
+            output_channels,
+            self.conv_op,
+            self.conv_kwargs,
+            self.norm_op,
+            self.norm_op_kwargs,
+            self.dropout_op,
+            self.dropout_op_kwargs,
+            self.nonlin,
+            self.nonlin_kwargs,
+        )
+        self.conv2 = ConvDropoutNormNonlin(
+            output_channels,
+            output_channels,
+            self.conv_op,
+            self.conv_kwargs,
+            self.norm_op,
+            self.norm_op_kwargs,
+            self.dropout_op,
+            self.dropout_op_kwargs,
+            self.nonlin,
+            self.nonlin_kwargs,
+        )
 
+    def forward(self, x):
         x = self.conv1(x)
-        x = self.bn1(x)
-        x = F.relu(x)
-
         x = self.conv2(x)
-        x = self.bn2(x)
-        x = F.relu(x)
-        x = self.dropout(x)
-
         return x
 
 
-# =============================================================================
+class DepthwiseSeparableConv(nn.Module):
+    """Original Yucca DepthwiseSeparableConv layer"""
+
+    def __init__(
+        self,
+        input_channels,
+        output_channels,
+        conv_op=nn.Conv3d,
+        kernel_size=3,
+        stride=1,
+        padding=1,
+        dilation=1,
+        bias=True,
+    ):
+        super().__init__()
+        self.depthconv = conv_op(
+            input_channels,
+            input_channels,
+            kernel_size,
+            groups=input_channels,
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            bias=bias,
+        )
+        self.pointwiseconv = conv_op(input_channels, output_channels, kernel_size=1)
+
+    def forward(self, x):
+        x = self.depthconv(x)
+        x = self.pointwiseconv(x)
+        return x
+
+
+# Original Yucca UNet Encoder (Exact Reproduction)
+
+class UNetEncoder(nn.Module):
+    """
+    Original Yucca UNetEncoder - exact reproduction for checkpoint compatibility
+    """
+
+    def __init__(
+        self,
+        input_channels: int,
+        starting_filters: int = 64,
+        conv_op=nn.Conv3d,
+        conv_kwargs={
+            "kernel_size": 3,
+            "stride": 1,
+            "padding": 1,
+            "dilation": 1,
+            "bias": True,
+        },
+        norm_op=nn.BatchNorm3d,
+        norm_op_kwargs={"eps": 1e-5, "affine": True, "momentum": 0.1},
+        dropout_op=nn.Dropout3d,
+        dropout_op_kwargs={"p": 0.0, "inplace": True},
+        nonlin=nn.LeakyReLU,
+        nonlin_kwargs={"negative_slope": 1e-2, "inplace": True},
+        weightInitializer=None,
+        basic_block=DoubleConvDropoutNormNonlin,
+    ) -> None:
+        super().__init__()
+
+        # Task specific
+        self.filters = starting_filters
+
+        # Model parameters
+        self.conv_op = conv_op
+        self.conv_kwargs = conv_kwargs
+        self.norm_op_kwargs = norm_op_kwargs
+        self.norm_op = norm_op
+        self.dropout_op = dropout_op
+        self.dropout_op_kwargs = dropout_op_kwargs
+        self.nonlin_kwargs = nonlin_kwargs
+        self.nonlin = nonlin
+        self.weightInitializer = weightInitializer
+        self.basic_block = basic_block
+
+        self.pool_op = nn.MaxPool3d
+
+        self.in_conv = self.basic_block(
+            input_channels=input_channels,
+            output_channels=self.filters,
+            conv_op=self.conv_op,
+            conv_kwargs=self.conv_kwargs,
+            norm_op=self.norm_op,
+            norm_op_kwargs=self.norm_op_kwargs,
+            dropout_op=self.dropout_op,
+            dropout_op_kwargs=self.dropout_op_kwargs,
+            nonlin=self.nonlin,
+            nonlin_kwargs=self.nonlin_kwargs,
+        )
+
+        self.pool1 = self.pool_op(2)
+        self.encoder_conv1 = self.basic_block(
+            input_channels=self.filters,
+            output_channels=self.filters * 2,
+            conv_op=self.conv_op,
+            conv_kwargs=self.conv_kwargs,
+            norm_op=self.norm_op,
+            norm_op_kwargs=self.norm_op_kwargs,
+            dropout_op=self.dropout_op,
+            dropout_op_kwargs=self.dropout_op_kwargs,
+            nonlin=self.nonlin,
+            nonlin_kwargs=self.nonlin_kwargs,
+        )
+
+        self.pool2 = self.pool_op(2)
+        self.encoder_conv2 = self.basic_block(
+            input_channels=self.filters * 2,
+            output_channels=self.filters * 4,
+            conv_op=self.conv_op,
+            conv_kwargs=self.conv_kwargs,
+            norm_op=self.norm_op,
+            norm_op_kwargs=self.norm_op_kwargs,
+            dropout_op=self.dropout_op,
+            dropout_op_kwargs=self.dropout_op_kwargs,
+            nonlin=self.nonlin,
+            nonlin_kwargs=self.nonlin_kwargs,
+        )
+
+        self.pool3 = self.pool_op(2)
+        self.encoder_conv3 = self.basic_block(
+            input_channels=self.filters * 4,
+            output_channels=self.filters * 8,
+            conv_op=self.conv_op,
+            conv_kwargs=self.conv_kwargs,
+            norm_op=self.norm_op,
+            norm_op_kwargs=self.norm_op_kwargs,
+            dropout_op=self.dropout_op,
+            dropout_op_kwargs=self.dropout_op_kwargs,
+            nonlin=self.nonlin,
+            nonlin_kwargs=self.nonlin_kwargs,
+        )
+
+        self.pool4 = self.pool_op(2)
+        self.encoder_conv4 = self.basic_block(
+            input_channels=self.filters * 8,
+            output_channels=self.filters * 16,  # 1024 filters for compatibility
+            conv_op=self.conv_op,
+            conv_kwargs=self.conv_kwargs,
+            norm_op=self.norm_op,
+            norm_op_kwargs=self.norm_op_kwargs,
+            dropout_op=self.dropout_op,
+            dropout_op_kwargs=self.dropout_op_kwargs,
+            nonlin=self.nonlin,
+            nonlin_kwargs=self.nonlin_kwargs,
+        )
+
+        if self.weightInitializer is not None:
+            logging.debug("UNetEncoder: initializing weights")
+            self.apply(self.weightInitializer)
+
+    def forward(self, x):
+        x0 = self.in_conv(x)
+
+        x1 = self.pool1(x0)
+        x1 = self.encoder_conv1(x1)
+
+        x2 = self.pool2(x1)
+        x2 = self.encoder_conv2(x2)
+
+        x3 = self.pool3(x2)
+        x3 = self.encoder_conv3(x3)
+
+        x4 = self.pool4(x3)
+        x4 = self.encoder_conv4(x4)
+
+        return [x0, x1, x2, x3, x4]
+
+
+
 # UNet-XL Encoder
-# =============================================================================
 
 class UNetXLEncoder(nn.Module):
-    """UNet-XL encoder for single modality."""
+    """UNet-XL encoder using original Yucca UNet architecture."""
 
     def __init__(
         self,
         in_channels: int = 1,
         starting_filters: int = 64,
-        max_filters: int = 512,
         depth: int = 5
     ):
         super().__init__()
 
-        self.depth = depth
-        self.encoders = nn.ModuleList()
-        self.pools = nn.ModuleList()
-        self.skip_connections = []
-
-        # Encoder path
-        current_channels = in_channels
-        current_filters = starting_filters
-
-        for i in range(depth):
-            # Encoder block
-            self.encoders.append(UNetEncoderBlock(current_channels, current_filters))
-
-            # Pooling (except for last layer)
-            if i < depth - 1:
-                self.pools.append(nn.MaxPool3d(2))
-
-            current_channels = current_filters
-            current_filters = min(current_filters * 2, max_filters)
+        # Use the original Yucca UNetEncoder for perfect compatibility
+        self.encoder = UNetEncoder(
+            input_channels=in_channels,
+            starting_filters=starting_filters,
+            basic_block=DoubleConvDropoutNormNonlin
+        )
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
         """Forward pass returning final features and skip connections."""
-        skip_features = []
+        # Get all encoder outputs [x0, x1, x2, x3, x4]
+        encoder_outputs = self.encoder(x)
 
-        # Encoder path
-        for i, encoder in enumerate(self.encoders):
-            x = encoder(x)
-            skip_features.append(x)
+        # Return final features and skip connections (exclude the last skip)
+        final_features = encoder_outputs[-1]  # x4 (bottleneck)
+        skip_features = encoder_outputs[:-1]  # [x0, x1, x2, x3]
 
-            if i < len(self.pools):
-                x = self.pools[i](x)
-
-        return x, skip_features[:-1]  # Don't return the last feature as skip
+        return final_features, skip_features
 
 
 # =============================================================================
@@ -329,7 +529,6 @@ class Task3FusionModel(nn.Module):
                 self.t2_encoder = UNetXLEncoder(
                     in_channels=1,
                     starting_filters=unet_params["starting_filters"],
-                    max_filters=unet_params["max_filters"],
                     depth=unet_params["depth"]
                 )
                 self.t1_encoder = None
@@ -337,7 +536,6 @@ class Task3FusionModel(nn.Module):
                 self.t1_encoder = UNetXLEncoder(
                     in_channels=1,
                     starting_filters=unet_params["starting_filters"],
-                    max_filters=unet_params["max_filters"],
                     depth=unet_params["depth"]
                 )
                 self.t2_encoder = None
@@ -346,14 +544,12 @@ class Task3FusionModel(nn.Module):
             self.t1_encoder = UNetXLEncoder(
                 in_channels=1,
                 starting_filters=unet_params["starting_filters"],
-                max_filters=unet_params["max_filters"],
                 depth=unet_params["depth"]
             )
 
             self.t2_encoder = UNetXLEncoder(
                 in_channels=1,
                 starting_filters=unet_params["starting_filters"],
-                max_filters=unet_params["max_filters"],
                 depth=unet_params["depth"]
             )
 
@@ -363,8 +559,10 @@ class Task3FusionModel(nn.Module):
 
         if not self.use_single_modality:
             # Only use fusion for dual modality
+            # Use the final encoder output channels (1024) to match original Yucca UNet
+            final_channels = unet_params["starting_filters"] * 16  # 64 * 16 = 1024
             self.fusion = Task3AttentionFusion3D(
-                channels=unet_params["max_filters"],
+                channels=final_channels,
                 use_gamma=fusion_params["use_gamma"],
                 attention_type=fusion_params["attention_type"]
             )
@@ -376,8 +574,10 @@ class Task3FusionModel(nn.Module):
         # REGRESSION HEAD
         # ========================================================================
 
+        # Use the final encoder output channels (1024) to match original Yucca UNet
+        final_channels = unet_params["starting_filters"] * 16  # 64 * 16 = 1024
         self.regression_head = RegressionHead(
-            in_channels=unet_params["max_filters"],
+            in_channels=final_channels,
             hidden_layers=regression_params["hidden_layers"],
             dropout_rate=regression_params["dropout_rate"]
         )
@@ -386,7 +586,7 @@ class Task3FusionModel(nn.Module):
         self.age_mean = config["age_mean"]
         self.age_std = config["age_std"]
 
-        logger.info(f"✅ Task3FusionModel initialized")
+        logger.info(f"Task3FusionModel initialized")
         logger.info(f"   Patch size: {self.patch_size}")
         logger.info(f"   Target spacing: {self.target_spacing}")
 
@@ -501,7 +701,7 @@ def create_model_with_pretrained_weights(
             state_dict = checkpoint
 
         model.load_state_dict(state_dict, strict=False)
-        logger.info("✅ Pretrained weights loaded successfully")
+        logger.info("Pretrained weights loaded successfully")
 
     return model
 
@@ -527,7 +727,7 @@ def model_summary(model: nn.Module) -> str:
     param_info = count_parameters(model)
     model_info = model.get_model_info() if hasattr(model, 'get_model_info') else {}
 
-    summary = ".1f"".1f"f"""
+    summary = f"""
 Model Summary:
 ==============
 Total Parameters: {param_info['total']:,}
@@ -545,11 +745,11 @@ Non-trainable Parameters: {param_info['non_trainable']:,}
 
 if __name__ == "__main__":
     # Test model creation
-    print("🧠 Testing Task 3 Model...")
+    print("Testing Task 3 Model...")
 
     # Create model
     model = create_task3_fusion_model()
-    print("✅ Model created successfully")
+    print("Model created successfully")
 
     # Print model summary
     print("\n" + model_summary(model))
@@ -561,8 +761,8 @@ if __name__ == "__main__":
 
     with torch.no_grad():
         output = model(t1, t2)
-        print(f"✅ Forward pass successful")
+        print(f"Forward pass successful")
         print(f"   Input shapes: T1={t1.shape}, T2={t2.shape}")
         print(f"   Output shape: {output.shape}")
-        print(".3f")
-    print("✅ Model module ready!")
+        print(f"   Mean output: {output.mean().item():.3f}")
+    print("Model module ready!")

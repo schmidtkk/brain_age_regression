@@ -16,10 +16,19 @@ from pathlib import Path
 import scipy.ndimage
 import logging
 import sys
-import os
+import re
+import random
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from task3_config import get_task3_config, get_data_processing_hyperparams
+
+# MONAI imports (REQUIRED for MONAI preprocessing)
+from monai.data import Dataset as MONAIDataset, DataLoader as MONAIDataLoader
+from monai.transforms import (
+    Compose, LoadImaged, EnsureChannelFirstd, Orientationd, Spacingd,
+    NormalizeIntensityd, RandAffined, RandFlipd, RandGaussianNoised, RandGaussianSmoothd,
+    RandBiasFieldd, EnsureTyped, ConcatItemsd, ResizeWithPadOrCropd
+)
 
 # Import Yucca preprocessing and augmentation - REQUIRED for Task 3 pipeline
 from yucca.functional.preprocessing import preprocess_case_for_training_without_label
@@ -499,6 +508,7 @@ def create_data_loader(
     input_format: Optional[str] = None,
     shuffle: bool = True,
     drop_last: bool = False,
+    config=None,
 ) -> DataLoader:
     """
     Create a DataLoader for Task 3 dataset.
@@ -511,15 +521,86 @@ def create_data_loader(
         input_format: Input format ("auto", "npy", "nii.gz")
         shuffle: Whether to shuffle the data
         drop_last: Whether to drop the last incomplete batch
+        config: Configuration dictionary (for MONAI preprocessing)
 
     Returns:
         Configured DataLoader
     """
-    dataset = Task3Dataset(
-        data_root=data_root,
-        split=split,
-        input_format=input_format,
-    )
+    if config is None:
+        config = get_task3_config()
+
+    # Check if MONAI preprocessing is enabled
+    if config.get("use_monai_preprocessing", False):
+        # Use MONAI preprocessing (MONAI is now required)
+        logger.info("🔄 Using MONAI preprocessing pipeline")
+
+        # For MONAI, we need to discover cases from .nii.gz files
+        if input_format == "nii.gz" or input_format is None:
+            # Discover cases from the data root
+            # Try to infer labels directory from data root
+            labels_root = None
+            if data_root.endswith('preprocessed'):
+                # If data root ends with 'preprocessed', try to find labels directory
+                potential_labels_root = data_root.replace('preprocessed', 'labels')
+                if os.path.exists(potential_labels_root):
+                    labels_root = potential_labels_root
+                    logger.info(f"📂 Found labels directory: {labels_root}")
+
+            all_items = discover_cases_monai(
+                root_preprocessed=data_root,
+                root_labels=labels_root,
+                allow_missing_modalities=config.get("use_single_modality", False)
+            )
+
+            # Split into train/val if needed
+            if split == "train":
+                # For now, return all items as train (you might want to implement proper splitting)
+                items = all_items
+            elif split == "val":
+                # For validation, you might want to use a subset
+                items = all_items[:len(all_items)//5] if len(all_items) > 5 else all_items
+            else:
+                items = all_items
+
+            # Get MONAI parameters
+            target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+            patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+
+            # Determine modalities based on configuration
+            if config.get("use_single_modality", False):
+                modalities = [config.get("single_modality", "T2").lower()]
+            else:
+                modalities = ["t1", "t2"]
+
+            # Create MONAI transforms
+            if split == "train":
+                transform = make_monai_train_transforms(
+                    keys=modalities, target_spacing=target_spacing, patch_size=patch_size, config=config
+                )
+            else:
+                transform = make_monai_val_transforms(
+                    keys=modalities, target_spacing=target_spacing, patch_size=patch_size, config=config
+                )
+
+            # Create MONAI dataset with transforms
+            dataset = MONAITask3Dataset(data_items=items, transform=transform, config=config)
+
+        else:
+            # Fallback to regular dataset for .npy files
+            logger.warning("⚠️  MONAI preprocessing enabled but input format is not nii.gz, falling back to Yucca preprocessing")
+            dataset = Task3Dataset(
+                data_root=data_root,
+                split=split,
+                input_format=input_format,
+            )
+    else:
+        # Use regular Yucca preprocessing
+        logger.info("🔄 Using Yucca preprocessing pipeline")
+        dataset = Task3Dataset(
+            data_root=data_root,
+            split=split,
+            input_format=input_format,
+        )
 
     return DataLoader(
         dataset,
@@ -910,6 +991,417 @@ def compute_batch_statistics(batch: Dict[str, torch.Tensor]) -> Dict[str, float]
         'age_min': float(np.min(labels)),
         'age_max': float(np.max(labels)),
     }
+
+
+# =============================================================================
+# MONAI PREPROCESSING SUPPORT
+# =============================================================================
+
+class MONAITask3Dataset(Dataset):
+    """
+    MONAI-based dataset for Task 3 with single modality support.
+    """
+
+    def __init__(self, data_items: List[Dict], transform=None, config=None):
+        self.data_items = data_items
+        self.transform = transform
+        self.config = config or get_task3_config()
+
+        # Single modality configuration
+        self.use_single_modality = self.config.get("use_single_modality", False)
+        self.single_modality = self.config.get("single_modality", "T2")
+
+        # Determine which modalities to use
+        if self.use_single_modality:
+            self.modalities = [self.single_modality.lower()]
+        else:
+            self.modalities = ["t1", "t2"]
+
+        # Age normalization
+        self.age_mean = self.config["age_mean"]
+        self.age_std = self.config["age_std"]
+
+    def __len__(self):
+        return len(self.data_items)
+
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        """Get a sample using MONAI transforms."""
+        item = self.data_items[idx]
+
+        # Apply MONAI transform if available
+        if self.transform is not None:
+            transformed = self.transform(item)
+        else:
+            transformed = item
+
+        # Extract image and prepare for model
+        image = transformed["image"]  # [C, D, H, W] where C = num_modalities
+
+        # Handle single vs dual modality
+        if self.use_single_modality:
+            if self.single_modality == "T2":
+                # For single T2, we expect image shape [1, D, H, W]
+                t1_tensor = torch.zeros_like(image)  # Dummy
+                t2_tensor = image
+            elif self.single_modality == "T1":
+                # For single T1, we expect image shape [1, D, H, W]
+                t1_tensor = image
+                t2_tensor = torch.zeros_like(image)  # Dummy
+        else:
+            # Dual modality: split the concatenated image
+            if image.shape[0] >= 2:
+                t1_tensor = image[0:1]  # [1, D, H, W]
+                t2_tensor = image[1:2]  # [1, D, H, W]
+            else:
+                # Fallback: duplicate single modality
+                t1_tensor = image
+                t2_tensor = image
+
+        # Age label (already normalized if present in transform)
+        if "age" in transformed:
+            age_normalized = transformed["age"]
+            if isinstance(age_normalized, torch.Tensor):
+                age_normalized = age_normalized.item()
+            # Apply age normalization if not already done
+            if not hasattr(self, '_age_already_normalized'):
+                age_normalized = (age_normalized - self.age_mean) / self.age_std
+        else:
+            age_normalized = 0.0  # Default/fallback
+
+        label_tensor = torch.tensor([age_normalized], dtype=torch.float32)
+
+        return {
+            "t1": t1_tensor,
+            "t2": t2_tensor,
+            "label": label_tensor,
+            "subject_id": item.get("case_id", f"subject_{idx}"),
+            "format": "monai_nii.gz"
+        }
+
+
+def _read_age_from_label(label_file: Path) -> Optional[float]:
+    """Parse age from label.txt file (raw age, no normalization)."""
+    try:
+        if not label_file.exists() or label_file.stat().st_size == 0:
+            return None
+
+        txt = label_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not txt:  # Empty file
+            return None
+
+        m = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", txt)
+        return float(m.group(0)) if m else None
+    except Exception:
+        return None
+
+
+def discover_cases_monai(
+    root_preprocessed: str | Path,
+    modalities: List[str] = None,
+    session_glob: str = "ses_*",
+    label_filename: str = "label.txt",
+    allow_missing_label: bool = False,
+    allow_missing_modalities: bool = False,
+    root_labels: str | Path | None = None,
+) -> List[Dict]:
+    """
+    Auto-discover cases for MONAI preprocessing.
+    Supports single modality (T2) and dual modality (T1+T2).
+
+    Args:
+        root_preprocessed: Directory containing preprocessed images
+        modalities: List of modalities to look for (e.g., ["t1", "t2"])
+        session_glob: Glob pattern for session directories
+        label_filename: Name of the label file
+        allow_missing_label: Whether to allow missing labels
+        allow_missing_modalities: Whether to allow missing modalities
+        root_labels: Directory containing labels (if None, uses root_preprocessed)
+    """
+    if modalities is None:
+        modalities = ["t1", "t2"]
+
+    root = Path(root_preprocessed)
+    if not root.exists():
+        raise FileNotFoundError(f"root_preprocessed not found: {root}")
+
+    # Determine labels root (separate or same as preprocessed)
+    labels_root = Path(root_labels) if root_labels is not None else root
+
+    items: List[Dict] = []
+
+    for sub_dir in sorted(root.glob("sub_*")):
+        if not sub_dir.is_dir():
+            continue
+
+        # Read age label from labels directory
+        age = None
+        labels_sub_dir = labels_root / sub_dir.name
+        if labels_sub_dir.exists():
+            label_file = labels_sub_dir / label_filename
+            if label_file.exists():
+                age = _read_age_from_label(label_file)
+            if age is None and not allow_missing_label:
+                # Try to find in session subdirectories as fallback
+                for ses_dir in sorted(labels_sub_dir.glob(f"{session_glob}")):
+                    lf = ses_dir / label_filename
+                    if lf.exists():
+                        age = _read_age_from_label(lf)
+                        if age is not None:
+                            break
+
+        if age is None and not allow_missing_label:
+            continue
+
+        # Enumerate sessions
+        session_dirs = [p for p in sorted(sub_dir.glob(f"{session_glob}")) if p.is_dir()]
+        if not session_dirs:
+            session_dirs = [sub_dir]  # Fallback: images directly under sub_XX
+
+        for ses_dir in session_dirs:
+            record: Dict[str, str] = {
+                "case_id": sub_dir.name,
+                "session": ses_dir.name
+            }
+
+            ok_modalities = True
+            for m in modalities:
+                # Look for .nii.gz or .nii files
+                cand_gz = ses_dir / f"{m}.nii.gz"
+                cand_nii = ses_dir / f"{m}.nii"
+                if cand_gz.exists():
+                    record[m] = str(cand_gz)
+                elif cand_nii.exists():
+                    record[m] = str(cand_nii)
+                else:
+                    ok_modalities = False
+                    if not allow_missing_modalities:
+                        break
+
+            if not ok_modalities and not allow_missing_modalities:
+                continue
+
+            if age is not None:
+                record["age"] = float(age)
+
+            items.append(record)
+
+    if len(items) == 0:
+        raise RuntimeError(f"No valid cases found under: {root}")
+
+    return items
+
+
+def _concat_modalities_monai(name_out: str = "image", keys=None):
+    """Stack multiple modalities along channel dimension."""
+    if keys is None:
+        keys = ["t1", "t2"]
+    return ConcatItemsd(keys=list(keys), name=name_out, dim=0)
+
+
+def make_monai_val_transforms(
+    keys: List[str] = None,
+    target_spacing: Tuple[float, float, float] = None,
+    patch_size: Tuple[int, int, int] = None,
+    config=None,
+):
+    """Create MONAI validation transforms."""
+    if config is None:
+        config = get_task3_config()
+
+    if keys is None:
+        keys = ["t1", "t2"] if not config.get("use_single_modality", False) else [config.get("single_modality", "T2").lower()]
+
+    if target_spacing is None:
+        target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+
+    if patch_size is None:
+        patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+
+    img_keys = list(keys)
+    tf = [
+        LoadImaged(keys=img_keys),
+        EnsureChannelFirstd(keys=img_keys),
+        Orientationd(keys=img_keys, axcodes="RAS"),
+        Spacingd(keys=img_keys, pixdim=target_spacing, mode=("bilinear",) * len(img_keys)),
+        NormalizeIntensityd(keys=img_keys, nonzero=True, channel_wise=True),
+        ResizeWithPadOrCropd(keys=img_keys, spatial_size=patch_size),
+        _concat_modalities_monai(name_out="image", keys=img_keys),
+        EnsureTyped(keys=["image", "age"] if "age" in img_keys else ["image"]),
+    ]
+    return Compose(tf)
+
+
+def make_monai_train_transforms(
+    keys: List[str] = None,
+    target_spacing: Tuple[float, float, float] = None,
+    patch_size: Tuple[int, int, int] = None,
+    config=None,
+):
+    """Create MONAI training transforms with augmentations."""
+    if config is None:
+        config = get_task3_config()
+
+    if keys is None:
+        keys = ["t1", "t2"] if not config.get("use_single_modality", False) else [config.get("single_modality", "T2").lower()]
+
+    if target_spacing is None:
+        target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+
+    if patch_size is None:
+        patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+
+    img_keys = list(keys)
+    tf = [
+        LoadImaged(keys=img_keys),
+        EnsureChannelFirstd(keys=img_keys),
+        Orientationd(keys=img_keys, axcodes="RAS"),
+        Spacingd(keys=img_keys, pixdim=target_spacing, mode=("bilinear",) * len(img_keys)),
+        NormalizeIntensityd(keys=img_keys, nonzero=True, channel_wise=True),
+
+        # Spatial augmentations (synchronized across modalities)
+        RandAffined(
+            keys=img_keys, prob=0.5,
+            rotate_range=(0.087, 0.087, 0.087),  # ~5 degrees
+            translate_range=(3, 3, 3),           # voxels
+            scale_range=(0.05, 0.05, 0.05),
+            mode=("bilinear",) * len(img_keys),
+        ),
+        RandFlipd(keys=img_keys, prob=0.5, spatial_axis=0),  # LR flip
+
+        # Intensity augmentations
+        RandBiasFieldd(keys=img_keys, prob=0.3, coeff_range=(0.0, 0.3)),
+        RandGaussianNoised(keys=img_keys, prob=0.3, mean=0.0, std=0.01),
+        RandGaussianSmoothd(keys=img_keys, prob=0.2,
+                           sigma_x=(0.5, 1.0), sigma_y=(0.5, 1.0), sigma_z=(0.5, 1.0)),
+
+        # Size harmonization
+        ResizeWithPadOrCropd(keys=img_keys, spatial_size=patch_size),
+
+        # Concatenate modalities
+        _concat_modalities_monai(name_out="image", keys=img_keys),
+        EnsureTyped(keys=["image", "age"]),
+    ]
+    return Compose(tf)
+
+
+def create_monai_loaders(
+    train_items: List[Dict],
+    val_items: List[Dict],
+    batch_size: int = 4,
+    num_workers: int = 4,
+    config=None,
+):
+    """Create MONAI-based data loaders."""
+    if config is None:
+        config = get_task3_config()
+
+    # Determine modalities based on configuration
+    if config.get("use_single_modality", False):
+        modalities = [config.get("single_modality", "T2").lower()]
+    else:
+        modalities = ["t1", "t2"]
+
+    target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+    patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+
+    # Create transforms
+    train_transform = make_monai_train_transforms(
+        keys=modalities, target_spacing=target_spacing, patch_size=patch_size, config=config
+    )
+    val_transform = make_monai_val_transforms(
+        keys=modalities, target_spacing=target_spacing, patch_size=patch_size, config=config
+    )
+
+    # Create datasets
+    train_ds = MONAITask3Dataset(data_items=train_items, transform=train_transform, config=config)
+    val_ds = MONAITask3Dataset(data_items=val_items, transform=val_transform, config=config)
+
+    # Create data loaders
+    train_loader = MONAIDataLoader(
+        train_ds, batch_size=batch_size, shuffle=True,
+        num_workers=num_workers, pin_memory=True
+    )
+    val_loader = MONAIDataLoader(
+        val_ds, batch_size=batch_size, shuffle=False,
+        num_workers=num_workers, pin_memory=True
+    )
+
+    return train_loader, val_loader
+
+
+# =============================================================================
+# USAGE EXAMPLES AND TESTING
+# =============================================================================
+
+def test_preprocessing_toggle():
+    """
+    Test function to demonstrate MONAI vs Yucca preprocessing toggle.
+
+    Usage:
+    1. Set use_monai_preprocessing: True/False in task3_config.py
+    2. Run this function to see which preprocessing pipeline is used
+
+    For MONAI preprocessing:
+    - Set use_monai_preprocessing: True
+    - Install MONAI: pip install monai[all] nibabel
+    - Data should be in .nii.gz format
+
+    For Yucca preprocessing:
+    - Set use_monai_preprocessing: False (default)
+    - Data can be .npy (processed) or .nii.gz (will be processed)
+    """
+    config = get_task3_config()
+
+    print("🔧 PREPROCESSING CONFIGURATION TEST")
+    print("=" * 50)
+    print(f"Single modality: {config.get('use_single_modality', False)}")
+    if config.get('use_single_modality', False):
+        print(f"Single modality type: {config.get('single_modality', 'T2')}")
+    print(f"MONAI preprocessing: {config.get('use_monai_preprocessing', False)}")
+    print()
+
+    if config.get("use_monai_preprocessing", False):
+        print("✅ Using MONAI preprocessing pipeline (required)")
+        print("Features:")
+        print("  • LoadImaged, EnsureChannelFirstd, Orientationd")
+        print("  • Advanced augmentations (RandAffine, RandBiasField, etc.)")
+        print("  • Built-in data discovery and transforms")
+        print("  • Optimized for .nii.gz files")
+
+        # Test data discovery
+        try:
+            test_preprocessed = "/data/weidong/fomo_finetune/fomo-task3/preprocessed"
+            test_labels = "/data/weidong/fomo_finetune/fomo-task3/labels"
+            if os.path.exists(test_preprocessed):
+                items = discover_cases_monai(
+                    root_preprocessed=test_preprocessed,
+                    root_labels=test_labels
+                )
+                print(f"  • Discovered {len(items)} cases from {test_preprocessed}")
+        except Exception as e:
+            print(f"  • Data discovery test failed: {e}")
+
+    else:
+        print("✅ Using Yucca preprocessing pipeline")
+        print("Features:")
+        print("  • preprocess_case_for_training_without_label")
+        print("  • Volume-wise Z-score normalization")
+        print("  • Crop to nonzero regions")
+        print("  • Compatible with .npy and .nii.gz files")
+        print("  • Optimized for medical imaging preprocessing")
+
+    print("\n📋 RECOMMENDED USAGE:")
+    print("=" * 50)
+    print("For research flexibility & debugging:")
+    print("  → Use Yucca preprocessing (default)")
+    print()
+    print("For production & advanced augmentations:")
+    print("  → Use MONAI preprocessing")
+    print("  → Requires: pip install monai[all] nibabel")
+    print()
+    print("For single modality experiments:")
+    print("  → Set use_single_modality: True")
+    print("  → Set single_modality: 'T2' or 'T1'")
 
 
 

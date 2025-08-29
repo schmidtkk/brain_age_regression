@@ -8,9 +8,7 @@ All parameters are hard-coded for reproducibility and simplicity.
 from typing import Dict, Any, List, Tuple
 import os
 
-# =============================================================================
-# TASK 3 CONFIGURATION
-# =============================================================================
+# Task 3 Configuration
 
 TASK3_CONFIG: Dict[str, Any] = {
     # Basic Task Information
@@ -24,6 +22,14 @@ TASK3_CONFIG: Dict[str, Any] = {
     "modality_order": ["T1", "T2"],
     "use_single_modality": True,  # Set to True to use T2 only
     "single_modality": "T2",       # Which modality to use when single_modality is True
+
+    # Preprocessing Backend Configuration
+    "use_monai_preprocessing": False,  # Set to True to use MONAI instead of Yucca
+    
+    # MONAI is REQUIRED: pip install monai[all] nibabel
+    # MONAI offers more advanced augmentations
+    "monai_target_spacing": [0.5078, 0.7917, 6.0000],  # Same as Yucca for consistency
+    "monai_patch_size": [256, 256, 32],
 
     # Model Architecture
     "model_architecture": "unet_xl",
@@ -45,7 +51,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     "patch_size": [256, 256, 32],
 
     # Training Configuration
-    "batch_size": 2,
+    "batch_size": 1,
     "num_workers": 4,
     "epochs": 100,
     "learning_rate": 1e-4,
@@ -91,28 +97,26 @@ TASK3_CONFIG: Dict[str, Any] = {
     # Pretrained Weights
     "use_pretrained_weights": True,
     "pretrained_ckpt_paths": {
-        "t1": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt",
-        "t2": "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t2.ckpt"
+        "t1": os.environ.get("T1_CKPT_PATH", "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t1.ckpt"),
+        "t2": os.environ.get("T2_CKPT_PATH", "/home/weidongguo/workspace/fomo2025/baseline-codebase-main/ckpt/t2.ckpt")
     },
     "pretrained_weight_strict": False,
     "pretrained_weight_verbose": True,
 
     # Early Stopping
-    "early_stopping": False,
+    "early_stopping": False,  # Enable early stopping for better training efficiency
     "early_stopping_patience": 15,
     "early_stopping_monitor": "val/mae",
     "early_stopping_mode": "min",
 
     # Hardware
     "precision": "bf16-mixed",
-    "num_devices": 2,
+    "num_devices": 1,
     "gradient_clip_val": 1.0,
     "gradient_clip_algo": "norm",
 }
 
-# =============================================================================
-# MODEL ARCHITECTURE HYPERPARAMETERS
-# =============================================================================
+# Model Architecture Hyperparameters
 
 MODEL_HYPERPARAMS = {
     # UNet-XL Architecture
@@ -146,14 +150,12 @@ MODEL_HYPERPARAMS = {
     }
 }
 
-# =============================================================================
-# TRAINING HYPERPARAMETERS
-# =============================================================================
+# Training Hyperparameters
 
 TRAINING_HYPERPARAMS = {
     # Basic Training
     "epochs": 100,
-    "batch_size": 2,
+    "batch_size": 1,
     "num_workers": 4,
     "pin_memory": True,
     "persistent_workers": True,
@@ -171,15 +173,6 @@ TRAINING_HYPERPARAMS = {
     "cosine_epochs": 70,     # Number of epochs for cosine annealing
     "linear_epochs": 25,     # Number of epochs for linear decay
 
-    # # Phase-based Training
-    # "phase1_epochs": 4,
-    # "phase1_head_lr": 1e-3,
-    # "phase1_encoder_lr": 0.0,
-
-    # "phase2_epochs": 96,
-    # "phase2_head_lr": 3e-4,
-    # "phase2_encoder_lr": 3e-5,
-
     # Epoch-based Training
     "log_every_n_epochs": 1,  # Log every epoch
     "val_every_n_epochs": 1,  # Validate every epoch
@@ -187,9 +180,7 @@ TRAINING_HYPERPARAMS = {
     "max_steps": 10000,
 }
 
-# =============================================================================
-# OPTIMIZATION HYPERPARAMETERS
-# =============================================================================
+# Optimization Hyperparameters
 
 OPTIMIZATION_HYPERPARAMS = {
     "optimizer": "adamw",
