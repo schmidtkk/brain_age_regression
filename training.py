@@ -1441,14 +1441,14 @@ def train_single_fold(
     # Get max epochs from config
     max_epochs = config.get('epochs', 100) if config else 100
 
-    # Create trainer
+    # Create trainer (force single GPU, no distributed strategy)
     trainer = L.Trainer(
         max_epochs=max_epochs,
         callbacks=callbacks,
         logger=tensorboard_logger,
         precision=config.get("precision", "bf16-mixed"),
         accelerator="gpu",
-        devices=config.get("devices", [0]),
+        devices=1,
         gradient_clip_val=config.get("gradient_clip_val", 1.0),
         # Removed log_every_n_steps for epoch-based logging
     )

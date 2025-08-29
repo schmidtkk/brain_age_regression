@@ -35,6 +35,9 @@ TASK3_CONFIG: Dict[str, Any] = {
     "raw_data_dir": "/data/weidong/fomo_finetune/fomo-task3",        # Raw nii.gz files for inference
     "preprocessed_data_dir": "/data/weidong/fomo-finetune/Task003_FOMO3_fusion",  # Pre-processed npy files for training
 
+    # Data Pipeline Selection (NEW)
+    "data_pipeline": "yucca",  # "yucca" or "monai" - Controls which preprocessing pipeline to use
+    
     # Preprocessing Backend Configuration
     "use_monai_preprocessing": False,  # Set to True to use MONAI instead of Yucca
     "monai_available": False,  # Will be set to True if MONAI imports successfully

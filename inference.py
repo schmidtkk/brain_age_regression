@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 def parse_arguments():
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description="Task 3 - Brain Age Regression Inference",
+        description="Task 3 - Brain Age Regression Inference with TTA and K-fold Ensemble",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
 
@@ -42,10 +42,15 @@ def parse_arguments():
         help="Directory containing subject data (.npy or .nii.gz format)"
     )
 
-    parser.add_argument(
+    # Model selection (mutually exclusive)
+    model_group = parser.add_mutually_exclusive_group(required=True)
+    model_group.add_argument(
         "--checkpoint_path",
-        required=True,
-        help="Path to trained model checkpoint (.ckpt file)"
+        help="Path to single trained model checkpoint (.ckpt file)"
+    )
+    model_group.add_argument(
+        "--kfold_checkpoint_pattern",
+        help="Pattern for k-fold checkpoints (e.g., 'runs/fold_*/checkpoints/best.ckpt')"
     )
 
     # Optional arguments
@@ -94,6 +99,56 @@ def parse_arguments():
         help="Create detailed inference report"
     )
 
+    # Test Time Augmentation (TTA) options
+    tta_group = parser.add_argument_group("Test Time Augmentation (TTA)")
+    tta_group.add_argument(
+        "--use_tta",
+        action="store_true",
+        help="Enable Test Time Augmentation"
+    )
+    tta_group.add_argument(
+        "--tta_flips",
+        nargs='+',
+        type=int,
+        default=[0, 1],
+        help="Spatial axes for flip augmentation (0=D, 1=H, 2=W)"
+    )
+    tta_group.add_argument(
+        "--tta_rotations",
+        nargs='+',
+        type=float,
+        default=[0, 5, -5, 10, -10],
+        help="Rotation angles in degrees for TTA"
+    )
+    tta_group.add_argument(
+        "--tta_scales",
+        nargs='+',
+        type=float,
+        default=[1.0, 0.95, 1.05],
+        help="Scale factors for TTA"
+    )
+    tta_group.add_argument(
+        "--tta_ensemble_mode",
+        choices=["mean", "median"],
+        default="mean",
+        help="Ensemble mode for TTA predictions"
+    )
+
+    # K-fold ensemble options
+    kfold_group = parser.add_argument_group("K-fold Ensemble")
+    kfold_group.add_argument(
+        "--kfold_ensemble_mode",
+        choices=["mean", "median", "weighted_mean"],
+        default="mean",
+        help="Ensemble mode for k-fold predictions"
+    )
+    kfold_group.add_argument(
+        "--kfold_weights",
+        nargs='+',
+        type=float,
+        help="Custom weights for k-fold ensemble (only used with weighted_mean)"
+    )
+
     return parser.parse_args()
 
 
@@ -106,10 +161,21 @@ def validate_inputs(args):
     if not data_dir.exists():
         raise FileNotFoundError(f"Data directory not found: {data_dir}")
 
-    # Check checkpoint
-    checkpoint_path = Path(args.checkpoint_path)
-    if not checkpoint_path.exists():
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    # Check checkpoint configuration
+    if args.checkpoint_path:
+        checkpoint_path = Path(args.checkpoint_path)
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+        inference_mode = "single_model"
+    elif args.kfold_checkpoint_pattern:
+        # Check if pattern matches any files
+        from glob import glob
+        checkpoint_paths = glob(args.kfold_checkpoint_pattern)
+        if not checkpoint_paths:
+            raise FileNotFoundError(f"No checkpoints found with pattern: {args.kfold_checkpoint_pattern}")
+        inference_mode = f"kfold_ensemble ({len(checkpoint_paths)} models)"
+    else:
+        raise ValueError("Must specify either --checkpoint_path or --kfold_checkpoint_pattern")
 
     # Discover subjects
     subjects = discover_subjects(str(data_dir))
@@ -117,6 +183,7 @@ def validate_inputs(args):
         raise ValueError(f"No valid subjects found in {data_dir}")
 
     logger.info(f"Found {len(subjects)} subjects to process")
+    logger.info(f"Inference mode: {inference_mode}")
 
     # Log subject types
     npy_count = sum(1 for s in subjects if s["format"] == "npy")
@@ -124,6 +191,21 @@ def validate_inputs(args):
 
     logger.info(f"   NPY format: {npy_count} subjects")
     logger.info(f"   NII.GZ format: {nii_count} subjects")
+
+    # Log TTA configuration if enabled
+    if args.use_tta:
+        logger.info("TTA Configuration:")
+        logger.info(f"   Flip axes: {args.tta_flips}")
+        logger.info(f"   Rotations: {args.tta_rotations}°")
+        logger.info(f"   Scales: {args.tta_scales}")
+        logger.info(f"   Ensemble mode: {args.tta_ensemble_mode}")
+
+    # Log k-fold configuration if enabled
+    if args.kfold_checkpoint_pattern:
+        logger.info("K-fold Ensemble Configuration:")
+        logger.info(f"   Ensemble mode: {args.kfold_ensemble_mode}")
+        if args.kfold_weights:
+            logger.info(f"   Custom weights: {args.kfold_weights}")
 
     # Check validation labels if provided
     if args.validation_labels:
@@ -177,8 +259,8 @@ def main():
     # Parse arguments
     args = parse_arguments()
 
-    logger.info("Brain Age Regression Inference")
-    logger.info("=" * 60)
+    logger.info("Brain Age Regression Inference with TTA and K-fold Ensemble")
+    logger.info("=" * 70)
 
     # Validate inputs
     subjects = validate_inputs(args)
@@ -190,13 +272,39 @@ def main():
     config = InferenceConfig(
         batch_size=args.batch_size,
         device=device,
-        verbose=args.verbose
+        verbose=args.verbose,
+        
+        # TTA configuration
+        use_tta=args.use_tta,
+        tta_flips=args.tta_flips,
+        tta_rotations=args.tta_rotations,
+        tta_scales=args.tta_scales,
+        tta_ensemble_mode=args.tta_ensemble_mode,
+        
+        # K-fold ensemble configuration
+        use_kfold_ensemble=bool(args.kfold_checkpoint_pattern),
+        kfold_checkpoint_pattern=args.kfold_checkpoint_pattern,
+        kfold_ensemble_mode=args.kfold_ensemble_mode,
+        kfold_weights=args.kfold_weights
     )
 
     logger.info("Inference Configuration:")
     logger.info(f"   Device: {device}")
     logger.info(f"   Batch size: {config.batch_size}")
     logger.info(f"   Output format: {args.output_format}")
+    
+    # Display inference features
+    features = []
+    if config.use_tta:
+        n_variants = 1 + len(config.tta_flips) + len([r for r in config.tta_rotations if r != 0]) + len([s for s in config.tta_scales if s != 1.0])
+        features.append(f"TTA ({n_variants} variants)")
+    if config.use_kfold_ensemble:
+        features.append("K-fold ensemble")
+    
+    if features:
+        logger.info(f"   Features: {' + '.join(features)}")
+    else:
+        logger.info("   Features: Standard inference")
 
     # Load validation labels if provided
     validation_labels = None
@@ -209,7 +317,8 @@ def main():
         data_dir=args.data_dir,
         checkpoint_path=args.checkpoint_path,
         output_path=args.output_path,
-        config=config
+        config=config,
+        kfold_checkpoint_pattern=args.kfold_checkpoint_pattern
     )
 
     # Validation if labels provided
@@ -241,6 +350,7 @@ def main():
             logger.info(f"   MAE: {validation_metrics['mae']:.3f}")
             logger.info(f"   RMSE: {validation_metrics['rmse']:.3f}")
             logger.info(f"   R2: {validation_metrics['r2']:.3f}")
+            logger.info(f"   Correlation: {validation_metrics['correlation']:.3f}")
 
     # Create detailed report if requested
     if args.create_report:
@@ -253,16 +363,27 @@ def main():
         logger.info(f"Detailed report saved to: {report_path}")
 
     # Final summary
-    logger.info("\n" + "=" * 60)
+    logger.info("\n" + "=" * 70)
     logger.info("INFERENCE COMPLETED")
-    logger.info("=" * 60)
+    logger.info("=" * 70)
     logger.info(f"Total subjects: {results_summary['total_subjects']}")
     logger.info(f"Successfully processed: {results_summary['successful_subjects']}")
     logger.info(f"Failed: {results_summary['failed_subjects']}")
 
     if results_summary['successful_subjects'] > 0:
         logger.info(f"Mean predicted age: {results_summary.get('mean_age', 0):.2f}")
-        logger.info(f"Results saved to: {args.output_path}")
+        
+        # Log inference configuration used
+        inference_config = results_summary.get('inference_config', {})
+        if inference_config.get('use_tta') or inference_config.get('use_kfold_ensemble'):
+            logger.info("Enhanced inference features used:")
+            if inference_config.get('use_tta'):
+                logger.info(f"   TTA: {inference_config.get('tta_variants', 0)} variants")
+            if inference_config.get('use_kfold_ensemble'):
+                logger.info(f"   K-fold ensemble: {inference_config.get('kfold_models', 0)} models")
+        
+        if args.output_path:
+            logger.info(f"Results saved to: {args.output_path}")
 
     logger.info("Inference completed successfully!")
 

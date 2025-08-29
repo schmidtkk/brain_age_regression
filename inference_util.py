@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Union, Any
 from dataclasses import dataclass
 import logging
+from glob import glob
 
 from task3_config import get_task3_config
 from preprocessing import load_nifti_pair, preprocess_for_inference, discover_subjects
@@ -37,6 +38,28 @@ class InferenceConfig:
     age_mean: float = 61.87
     age_std: float = 15.09
     verbose: bool = True
+    
+    # TTA (Test Time Augmentation) configuration
+    use_tta: bool = False
+    tta_flips: List[int] = None  # Spatial axes to flip [0, 1, 2] for [D, H, W]
+    tta_rotations: List[float] = None  # Rotation angles in degrees
+    tta_scales: List[float] = None  # Scale factors
+    tta_ensemble_mode: str = "mean"  # "mean", "median", "voting"
+    
+    # K-fold ensembling configuration
+    use_kfold_ensemble: bool = False
+    kfold_checkpoint_pattern: str = None  # Pattern for k-fold checkpoints
+    kfold_ensemble_mode: str = "mean"  # "mean", "median", "weighted_mean"
+    kfold_weights: List[float] = None  # Custom weights for each fold
+    
+    def __post_init__(self):
+        """Set default TTA parameters if None."""
+        if self.tta_flips is None:
+            self.tta_flips = [0, 1]  # Flip along D and H axes
+        if self.tta_rotations is None:
+            self.tta_rotations = [0, 5, -5, 10, -10]  # Small rotations
+        if self.tta_scales is None:
+            self.tta_scales = [1.0, 0.95, 1.05]  # Small scale variations
 
 
 def load_trained_model(
@@ -93,6 +116,297 @@ def load_trained_model(
 
     except Exception as e:
         raise RuntimeError(f"Failed to load model: {e}")
+
+
+def load_kfold_ensemble_models(
+    checkpoint_pattern: str,
+    device: str = "auto"
+) -> List[torch.nn.Module]:
+    """
+    Load multiple models for k-fold ensemble inference.
+    
+    Args:
+        checkpoint_pattern: Pattern to find k-fold checkpoints (e.g., "runs/fold_*/checkpoints/best.ckpt")
+        device: Device to load models on
+        
+    Returns:
+        List of loaded models
+    """
+    # Find checkpoint files
+    checkpoint_paths = sorted(glob(checkpoint_pattern))
+    
+    if not checkpoint_paths:
+        raise FileNotFoundError(f"No checkpoints found with pattern: {checkpoint_pattern}")
+    
+    logger.info(f"Loading {len(checkpoint_paths)} models for ensemble:")
+    
+    models = []
+    for i, path in enumerate(checkpoint_paths):
+        logger.info(f"   Model {i+1}: {path}")
+        model = load_trained_model(path, device)
+        models.append(model)
+    
+    return models
+
+
+# =============================================================================
+# TEST TIME AUGMENTATION (TTA) FUNCTIONS
+# =============================================================================
+
+def apply_flip_augmentation(volume: torch.Tensor, axis: int) -> torch.Tensor:
+    """Apply flip augmentation to volume."""
+    # Add 2 to axis to account for batch and channel dimensions [B, C, D, H, W]
+    return torch.flip(volume, dims=[axis + 2])
+
+
+def apply_rotation_augmentation(volume: torch.Tensor, angle: float, axes: Tuple[int, int] = (3, 4)) -> torch.Tensor:
+    """Apply rotation augmentation to volume."""
+    # Convert angle to radians
+    angle_rad = np.radians(angle)
+    
+    # Create rotation matrix
+    cos_angle = np.cos(angle_rad)
+    sin_angle = np.sin(angle_rad)
+    
+    # Rotation around Z-axis (H-W plane)
+    theta = torch.tensor([[cos_angle, -sin_angle, 0],
+                         [sin_angle, cos_angle, 0]], dtype=volume.dtype, device=volume.device)
+    
+    # Expand for batch size
+    theta = theta.unsqueeze(0).repeat(volume.size(0), 1, 1)
+    
+    # Apply rotation for each slice along depth dimension
+    rotated_slices = []
+    for d in range(volume.size(2)):  # Iterate over depth
+        slice_2d = volume[:, :, d:d+1, :, :].squeeze(2)  # [B, C, H, W]
+        grid = F.affine_grid(theta, slice_2d.size(), align_corners=False)
+        rotated_slice = F.grid_sample(slice_2d, grid, align_corners=False, mode='bilinear', padding_mode='zeros')
+        rotated_slices.append(rotated_slice.unsqueeze(2))
+    
+    return torch.cat(rotated_slices, dim=2)
+
+
+def apply_scale_augmentation(volume: torch.Tensor, scale: float) -> torch.Tensor:
+    """Apply scale augmentation to volume."""
+    if scale == 1.0:
+        return volume
+    
+    # Calculate new size
+    original_size = volume.shape[2:]  # [D, H, W]
+    new_size = [int(dim * scale) for dim in original_size]
+    
+    # Resize volume
+    resized = F.interpolate(volume, size=new_size, mode='trilinear', align_corners=False)
+    
+    # Crop or pad to original size
+    if scale > 1.0:
+        # Crop to original size
+        d_start = (new_size[0] - original_size[0]) // 2
+        h_start = (new_size[1] - original_size[1]) // 2
+        w_start = (new_size[2] - original_size[2]) // 2
+        
+        result = resized[
+            :, :,
+            d_start:d_start + original_size[0],
+            h_start:h_start + original_size[1],
+            w_start:w_start + original_size[2]
+        ]
+    else:
+        # Pad to original size
+        pad_d = (original_size[0] - new_size[0]) // 2
+        pad_h = (original_size[1] - new_size[1]) // 2
+        pad_w = (original_size[2] - new_size[2]) // 2
+        
+        padding = (pad_w, pad_w, pad_h, pad_h, pad_d, pad_d)
+        result = F.pad(resized, padding, mode='constant', value=0)
+    
+    return result
+
+
+def generate_tta_variants(
+    t1_batch: torch.Tensor,
+    t2_batch: torch.Tensor,
+    config: InferenceConfig
+) -> List[Tuple[torch.Tensor, torch.Tensor, str]]:
+    """
+    Generate Test Time Augmentation variants.
+    
+    Args:
+        t1_batch: T1 volume batch [B, C, D, H, W]
+        t2_batch: T2 volume batch [B, C, D, H, W]
+        config: Inference configuration with TTA settings
+        
+    Returns:
+        List of (t1_variant, t2_variant, transform_name) tuples
+    """
+    variants = []
+    
+    # Original (no augmentation)
+    variants.append((t1_batch.clone(), t2_batch.clone(), "original"))
+    
+    # Flip augmentations
+    for axis in config.tta_flips:
+        if axis < 3:  # Only apply to spatial dimensions
+            t1_flipped = apply_flip_augmentation(t1_batch, axis)
+            t2_flipped = apply_flip_augmentation(t2_batch, axis)
+            variants.append((t1_flipped, t2_flipped, f"flip_axis_{axis}"))
+    
+    # Rotation augmentations
+    for angle in config.tta_rotations:
+        if angle != 0:
+            t1_rotated = apply_rotation_augmentation(t1_batch, angle)
+            t2_rotated = apply_rotation_augmentation(t2_batch, angle)
+            variants.append((t1_rotated, t2_rotated, f"rotation_{angle}deg"))
+    
+    # Scale augmentations
+    for scale in config.tta_scales:
+        if scale != 1.0:
+            t1_scaled = apply_scale_augmentation(t1_batch, scale)
+            t2_scaled = apply_scale_augmentation(t2_batch, scale)
+            variants.append((t1_scaled, t2_scaled, f"scale_{scale}"))
+    
+    logger.info(f"Generated {len(variants)} TTA variants")
+    return variants
+
+
+def ensemble_tta_predictions(
+    predictions_list: List[torch.Tensor],
+    mode: str = "mean"
+) -> torch.Tensor:
+    """
+    Ensemble multiple TTA predictions.
+    
+    Args:
+        predictions_list: List of prediction tensors
+        mode: Ensemble mode ("mean", "median", "voting")
+        
+    Returns:
+        Ensembled predictions
+    """
+    if len(predictions_list) == 1:
+        return predictions_list[0]
+    
+    # Stack predictions
+    all_predictions = torch.stack(predictions_list, dim=0)  # [N_variants, B]
+    
+    if mode == "mean":
+        return torch.mean(all_predictions, dim=0)
+    elif mode == "median":
+        return torch.median(all_predictions, dim=0)[0]
+    elif mode == "voting":
+        # For regression, use mean (voting doesn't apply)
+        logger.warning("Voting mode not applicable for regression, using mean")
+        return torch.mean(all_predictions, dim=0)
+    else:
+        raise ValueError(f"Unknown ensemble mode: {mode}")
+
+
+def run_inference_with_tta(
+    model: torch.nn.Module,
+    t1_batch: torch.Tensor,
+    t2_batch: torch.Tensor,
+    config: InferenceConfig,
+    device: str = "cuda"
+) -> torch.Tensor:
+    """
+    Run inference with Test Time Augmentation.
+    
+    Args:
+        model: Trained model
+        t1_batch: T1 volume batch
+        t2_batch: T2 volume batch
+        config: Inference configuration with TTA settings
+        device: Device to run inference on
+        
+    Returns:
+        Ensembled predictions
+    """
+    if not config.use_tta:
+        return run_inference_batch(model, t1_batch, t2_batch, device)
+    
+    model.eval()
+    predictions_list = []
+    
+    # Generate TTA variants
+    variants = generate_tta_variants(t1_batch, t2_batch, config)
+    
+    with torch.no_grad():
+        for t1_variant, t2_variant, transform_name in variants:
+            # Move to device
+            t1_variant = t1_variant.to(device)
+            t2_variant = t2_variant.to(device)
+            
+            # Run inference
+            predictions = model(t1_variant, t2_variant)
+            predictions_list.append(predictions.cpu())
+            
+            if config.verbose:
+                logger.debug(f"TTA variant '{transform_name}': {predictions.mean().item():.3f}")
+    
+    # Ensemble predictions
+    ensembled = ensemble_tta_predictions(predictions_list, config.tta_ensemble_mode)
+    
+    if config.verbose:
+        logger.debug(f"TTA ensemble result: {ensembled.mean().item():.3f}")
+    
+    return ensembled
+
+
+def run_inference_with_kfold_ensemble(
+    models: List[torch.nn.Module],
+    t1_batch: torch.Tensor,
+    t2_batch: torch.Tensor,
+    config: InferenceConfig,
+    device: str = "cuda"
+) -> torch.Tensor:
+    """
+    Run inference with k-fold ensemble.
+    
+    Args:
+        models: List of trained models from different folds
+        t1_batch: T1 volume batch
+        t2_batch: T2 volume batch
+        config: Inference configuration
+        device: Device to run inference on
+        
+    Returns:
+        Ensembled predictions
+    """
+    predictions_list = []
+    
+    for i, model in enumerate(models):
+        model.eval()
+        
+        if config.use_tta:
+            # Use TTA for each model
+            predictions = run_inference_with_tta(model, t1_batch, t2_batch, config, device)
+        else:
+            # Regular inference
+            predictions = run_inference_batch(model, t1_batch, t2_batch, device)
+        
+        predictions_list.append(predictions)
+        
+        if config.verbose:
+            logger.debug(f"Model {i+1}/{len(models)}: {predictions.mean().item():.3f}")
+    
+    # Ensemble k-fold predictions
+    if config.kfold_ensemble_mode == "mean":
+        ensembled = torch.mean(torch.stack(predictions_list, dim=0), dim=0)
+    elif config.kfold_ensemble_mode == "median":
+        ensembled = torch.median(torch.stack(predictions_list, dim=0), dim=0)[0]
+    elif config.kfold_ensemble_mode == "weighted_mean" and config.kfold_weights:
+        weights = torch.tensor(config.kfold_weights, dtype=torch.float32)
+        weights = weights / weights.sum()  # Normalize weights
+        weighted_predictions = torch.stack(predictions_list, dim=0) * weights.unsqueeze(-1)
+        ensembled = torch.sum(weighted_predictions, dim=0)
+    else:
+        # Default to mean
+        ensembled = torch.mean(torch.stack(predictions_list, dim=0), dim=0)
+    
+    if config.verbose:
+        logger.debug(f"K-fold ensemble result: {ensembled.mean().item():.3f}")
+    
+    return ensembled
 
 
 def run_inference_batch(
@@ -206,16 +520,16 @@ def save_results(
 
 
 def run_inference_on_subject(
-    model: torch.nn.Module,
+    model: Union[torch.nn.Module, List[torch.nn.Module]],
     subject_data: Dict[str, Any],
     config: InferenceConfig,
     device: str = "cuda"
 ) -> Dict[str, float]:
     """
-    Run inference on a single subject.
+    Run inference on a single subject with optional TTA and k-fold ensemble.
 
     Args:
-        model: Trained model
+        model: Trained model or list of models for k-fold ensemble
         subject_data: Subject data dictionary
         config: Inference configuration
         device: Device to run inference on
@@ -264,8 +578,18 @@ def run_inference_on_subject(
     t1_tensor = torch.from_numpy(t1_processed).float().unsqueeze(0).unsqueeze(0)
     t2_tensor = torch.from_numpy(t2_processed).float().unsqueeze(0).unsqueeze(0)
 
-    # Run inference
-    predictions = run_inference_batch(model, t1_tensor, t2_tensor, device)
+    # Run inference based on configuration
+    if config.use_kfold_ensemble and isinstance(model, list):
+        # K-fold ensemble inference
+        predictions = run_inference_with_kfold_ensemble(model, t1_tensor, t2_tensor, config, device)
+    elif config.use_tta and isinstance(model, torch.nn.Module):
+        # TTA inference with single model
+        predictions = run_inference_with_tta(model, t1_tensor, t2_tensor, config, device)
+    elif isinstance(model, torch.nn.Module):
+        # Regular inference with single model
+        predictions = run_inference_batch(model, t1_tensor, t2_tensor, device)
+    else:
+        raise ValueError("Invalid model configuration for inference")
 
     # Postprocess predictions
     denormalized_predictions = postprocess_predictions(
@@ -281,30 +605,41 @@ def run_inference_on_subject(
 
 def run_inference_on_directory(
     data_dir: Union[str, Path],
-    checkpoint_path: Union[str, Path],
-    output_path: Union[str, Path],
-    config: Optional[InferenceConfig] = None
+    checkpoint_path: Union[str, Path, None] = None,
+    output_path: Union[str, Path] = None,
+    config: Optional[InferenceConfig] = None,
+    kfold_checkpoint_pattern: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Run inference on all subjects in a directory.
+    Run inference on all subjects in a directory with support for TTA and k-fold ensemble.
 
     Args:
         data_dir: Directory containing subject data
-        checkpoint_path: Path to trained model checkpoint
+        checkpoint_path: Path to single model checkpoint (mutually exclusive with kfold_checkpoint_pattern)
         output_path: Output file path
         config: Inference configuration
+        kfold_checkpoint_pattern: Pattern for k-fold checkpoints (mutually exclusive with checkpoint_path)
 
     Returns:
         Dictionary with results summary
     """
     logger.info("Starting batch inference...")
     logger.info(f"   Data directory: {data_dir}")
-    logger.info(f"   Checkpoint: {checkpoint_path}")
-    logger.info(f"   Output: {output_path}")
+    
+    # Validate checkpoint configuration
+    if checkpoint_path and kfold_checkpoint_pattern:
+        raise ValueError("Cannot specify both checkpoint_path and kfold_checkpoint_pattern")
+    if not checkpoint_path and not kfold_checkpoint_pattern:
+        raise ValueError("Must specify either checkpoint_path or kfold_checkpoint_pattern")
 
     # Setup configuration
     if config is None:
         config = InferenceConfig()
+
+    # Update config based on checkpoint configuration
+    if kfold_checkpoint_pattern:
+        config.use_kfold_ensemble = True
+        config.kfold_checkpoint_pattern = kfold_checkpoint_pattern
 
     # Determine device
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -316,8 +651,30 @@ def run_inference_on_directory(
     if not subjects:
         raise ValueError(f"No valid subjects found in {data_dir}")
 
-    # Load model
-    model = load_trained_model(checkpoint_path, device)
+    # Load model(s)
+    if config.use_kfold_ensemble:
+        logger.info(f"   K-fold ensemble: {kfold_checkpoint_pattern}")
+        models = load_kfold_ensemble_models(kfold_checkpoint_pattern, device)
+        model_info = f"K-fold ensemble ({len(models)} models)"
+    else:
+        logger.info(f"   Single checkpoint: {checkpoint_path}")
+        models = load_trained_model(checkpoint_path, device)
+        model_info = "Single model"
+
+    # Log inference configuration
+    inference_mode = []
+    if config.use_tta:
+        inference_mode.append("TTA")
+    if config.use_kfold_ensemble:
+        inference_mode.append("K-fold ensemble")
+    
+    if inference_mode:
+        logger.info(f"   Inference mode: {' + '.join(inference_mode)}")
+    else:
+        logger.info("   Inference mode: Standard")
+
+    if output_path:
+        logger.info(f"   Output: {output_path}")
 
     # Process subjects
     all_predictions = []
@@ -328,18 +685,22 @@ def run_inference_on_directory(
         if config.verbose:
             logger.info(f"Processing subject {i+1}/{len(subjects)}: {subject_data['subject_id']}")
 
-        # Run inference
-        result = run_inference_on_subject(model, subject_data, config, device)
+        try:
+            # Run inference
+            result = run_inference_on_subject(models, subject_data, config, device)
 
-        if result["success"]:
-            all_predictions.append(result["predicted_age"])
-            all_subject_ids.append(result["subject_id"])
-            successful_subjects += 1
-        else:
-            logger.warning(f"Failed to process subject {result['subject_id']}: {result.get('error', 'Unknown error')}")
+            if result["success"]:
+                all_predictions.append(result["predicted_age"])
+                all_subject_ids.append(result["subject_id"])
+                successful_subjects += 1
+            else:
+                logger.warning(f"Failed to process subject {result['subject_id']}: {result.get('error', 'Unknown error')}")
+
+        except Exception as e:
+            logger.warning(f"Failed to process subject {subject_data['subject_id']}: {str(e)}")
 
     # Save results
-    if all_predictions:
+    if all_predictions and output_path:
         all_predictions = np.array(all_predictions)
         save_results(all_predictions, all_subject_ids, output_path)
 
@@ -352,21 +713,28 @@ def run_inference_on_directory(
             "std_age": float(np.std(all_predictions)),
             "min_age": float(np.min(all_predictions)),
             "max_age": float(np.max(all_predictions)),
-            "processed_subjects": all_subject_ids
+            "processed_subjects": all_subject_ids,
+            "model_info": model_info,
+            "inference_config": {
+                "use_tta": config.use_tta,
+                "use_kfold_ensemble": config.use_kfold_ensemble,
+                "tta_variants": len(config.tta_flips) + len(config.tta_rotations) + len(config.tta_scales) if config.use_tta else 0,
+                "kfold_models": len(models) if config.use_kfold_ensemble else 1
+            }
         }
     else:
         summary = {
             "total_subjects": len(subjects),
             "successful_subjects": 0,
             "failed_subjects": len(subjects),
-            "error": "No subjects were successfully processed"
+            "error": "No subjects were successfully processed" if not all_predictions else "No output path specified"
         }
 
     logger.info("Inference completed!")
     logger.info(f"   Processed {successful_subjects}/{len(subjects)} subjects successfully")
 
     if successful_subjects > 0:
-        logger.info(".2f")
+        logger.info(f"   Mean predicted age: {summary.get('mean_age', 0):.2f}")
 
     return summary
 

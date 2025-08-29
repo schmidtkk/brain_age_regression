@@ -1366,4 +1366,299 @@ def test_preprocessing_toggle():
     print("  → Set single_modality: 'T2' or 'T1'")
 
 
+# =============================================================================
+# DATA PIPELINE FACTORY FUNCTIONS
+# =============================================================================
+
+def create_data_loader_with_pipeline(
+    data_root: str,
+    pipeline: str = "yucca",
+    split: str = "train",
+    batch_size: int = 2,
+    num_workers: int = 4,
+    shuffle: Optional[bool] = None,
+    config: Optional[Dict[str, Any]] = None,
+    subject_filter: Optional[List[str]] = None,
+    **kwargs
+) -> DataLoader:
+    """
+    Create data loader using specified pipeline (Yucca or MONAI).
+    
+    Args:
+        data_root: Path to data directory
+        pipeline: "yucca" or "monai"
+        split: "train", "val", or "test"
+        batch_size: Batch size
+        num_workers: Number of worker processes
+        shuffle: Whether to shuffle data (auto-determined if None)
+        config: Configuration dictionary
+        subject_filter: List of subject IDs to include
+        **kwargs: Additional arguments
+        
+    Returns:
+        DataLoader for the specified pipeline
+    """
+    if config is None:
+        config = get_task3_config()
+    
+    # Update config with pipeline selection
+    config = config.copy()
+    config["data_pipeline"] = pipeline
+    
+    if pipeline == "yucca":
+        # Use existing Yucca-based data loader
+        return create_data_loader(
+            data_root=data_root,
+            split=split,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=shuffle,
+            config=config,
+            subject_filter=subject_filter,
+            **kwargs
+        )
+    
+    elif pipeline == "monai":
+        # Check if MONAI is available
+        try:
+            from monai_preproc import (
+                discover_cases, split_train_val, make_loaders,
+                make_infer_loader, BatchAug
+            )
+        except ImportError:
+            raise ImportError("MONAI pipeline requested but not available. Install with: pip install monai[all]")
+        
+        # Use MONAI-based data loader
+        return create_monai_data_loader(
+            data_root=data_root,
+            split=split,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            shuffle=shuffle,
+            config=config,
+            subject_filter=subject_filter,
+            **kwargs
+        )
+    
+    else:
+        raise ValueError(f"Unknown pipeline: {pipeline}. Must be 'yucca' or 'monai'")
+
+
+def create_monai_data_loader(
+    data_root: str,
+    split: str = "train",
+    batch_size: int = 2,
+    num_workers: int = 4,
+    shuffle: Optional[bool] = None,
+    config: Optional[Dict[str, Any]] = None,
+    subject_filter: Optional[List[str]] = None,
+    **kwargs
+) -> DataLoader:
+    """
+    Create MONAI-based data loader.
+    
+    Args:
+        data_root: Path to data directory
+        split: "train", "val", or "test"
+        batch_size: Batch size
+        num_workers: Number of worker processes
+        shuffle: Whether to shuffle data
+        config: Configuration dictionary
+        subject_filter: List of subject IDs to include
+        **kwargs: Additional arguments
+        
+    Returns:
+        MONAI-based DataLoader
+    """
+    from monai_preproc import discover_cases, split_train_val, make_loaders
+    
+    if config is None:
+        config = get_task3_config()
+    
+    # Auto-determine shuffle if not specified
+    if shuffle is None:
+        shuffle = (split == "train")
+    
+    logger.info(f"Creating MONAI data loader for {split} split")
+    
+    # Discover cases using MONAI format
+    all_cases = discover_cases(
+        root_preprocessed=data_root,
+        modalities=("t1", "t2"),
+        allow_missing_label=False
+    )
+    
+    # Filter by subject_filter if provided
+    if subject_filter:
+        filtered_cases = []
+        for case in all_cases:
+            if case["case_id"] in subject_filter:
+                filtered_cases.append(case)
+        all_cases = filtered_cases
+        logger.info(f"Filtered to {len(all_cases)} subjects based on subject_filter")
+    
+    if not all_cases:
+        raise ValueError(f"No cases found in {data_root}")
+    
+    # Split data
+    train_cases, val_cases = split_train_val(
+        all_cases, 
+        val_ratio=0.2, 
+        seed=config.get("random_seed", 42)
+    )
+    
+    # Select cases based on split
+    if split == "train":
+        cases = train_cases
+    elif split in ["val", "validation"]:
+        cases = val_cases
+    elif split == "test":
+        # For test split, use all cases (no labels needed)
+        cases = all_cases
+    else:
+        raise ValueError(f"Unknown split: {split}")
+    
+    # Get MONAI configuration
+    monai_config = config.get("monai_config", {})
+    target_spacing = monai_config.get("target_spacing", (1.0, 1.0, 1.0))
+    patch_size = monai_config.get("patch_size", (128, 128, 128))
+    
+    # Create MONAI data loaders
+    if split == "train":
+        train_loader, _ = make_loaders(
+            train_items=cases,
+            val_items=val_cases[:1],  # Dummy val set for MONAI
+            batch_size=batch_size,
+            num_workers=num_workers,
+            target_spacing=target_spacing,
+            patch_size=patch_size,
+            img_keys=("t1", "t2"),
+            label_key="age"
+        )
+        return train_loader
+    else:
+        _, val_loader = make_loaders(
+            train_items=train_cases[:1],  # Dummy train set for MONAI
+            val_items=cases,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            target_spacing=target_spacing,
+            patch_size=patch_size,
+            img_keys=("t1", "t2"),
+            label_key="age"
+        )
+        return val_loader
+
+
+def get_pipeline_info(pipeline: str) -> Dict[str, Any]:
+    """
+    Get information about a data pipeline.
+    
+    Args:
+        pipeline: Pipeline name ("yucca" or "monai")
+        
+    Returns:
+        Dictionary with pipeline information
+    """
+    if pipeline == "yucca":
+        return {
+            "name": "Yucca",
+            "description": "Standard Yucca preprocessing pipeline",
+            "available": True,
+            "features": [
+                "Volume-wise Z-normalization",
+                "Crop to non-zero",
+                "Resize to target size",
+                "Optimized for .npy format"
+            ],
+            "target_size": [256, 256, 32],
+            "target_spacing": [0.5078, 0.7917, 6.0000]
+        }
+    
+    elif pipeline == "monai":
+        monai_available = False
+        try:
+            import monai_preproc
+            monai_available = True
+        except ImportError:
+            pass
+            
+        return {
+            "name": "MONAI",
+            "description": "Advanced MONAI preprocessing with augmentations",
+            "available": monai_available,
+            "features": [
+                "Advanced augmentations",
+                "MixUp and CutMix support",
+                "Flexible transforms",
+                "Optimized for .nii.gz format"
+            ] if monai_available else ["Not available - install MONAI"],
+            "target_size": [128, 128, 128],
+            "target_spacing": [1.0, 1.0, 1.0]
+        }
+    
+    else:
+        return {
+            "name": "Unknown",
+            "description": f"Unknown pipeline: {pipeline}",
+            "available": False,
+            "features": [],
+            "error": f"Unknown pipeline: {pipeline}"
+        }
+
+
+def list_available_pipelines() -> Dict[str, Dict[str, Any]]:
+    """
+    List all available data pipelines.
+    
+    Returns:
+        Dictionary mapping pipeline names to their information
+    """
+    pipelines = {}
+    for pipeline in ["yucca", "monai"]:
+        pipelines[pipeline] = get_pipeline_info(pipeline)
+    
+    return pipelines
+
+
+def switch_data_pipeline(new_pipeline: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """
+    Switch the active data pipeline.
+    
+    Args:
+        new_pipeline: Pipeline to switch to ("yucca" or "monai")
+        config: Configuration to update (creates new if None)
+        
+    Returns:
+        Updated configuration
+    """
+    if config is None:
+        config = get_task3_config()
+    
+    # Validate pipeline
+    pipeline_info = get_pipeline_info(new_pipeline)
+    if not pipeline_info["available"]:
+        raise ValueError(f"Pipeline '{new_pipeline}' is not available: {pipeline_info.get('error', 'Unknown error')}")
+    
+    # Update configuration
+    updated_config = config.copy()
+    updated_config["data_pipeline"] = new_pipeline
+    
+    # Update pipeline-specific settings
+    if new_pipeline == "monai":
+        updated_config["use_monai_preprocessing"] = True
+        updated_config["patch_size"] = pipeline_info["target_size"]
+        updated_config["target_spacing"] = pipeline_info["target_spacing"]
+    else:
+        updated_config["use_monai_preprocessing"] = False
+        updated_config["patch_size"] = pipeline_info["target_size"]
+        updated_config["target_spacing"] = pipeline_info["target_spacing"]
+    
+    logger.info(f"Switched data pipeline to: {new_pipeline}")
+    logger.info(f"   Target size: {pipeline_info['target_size']}")
+    logger.info(f"   Target spacing: {pipeline_info['target_spacing']}")
+    
+    return updated_config
+
+
 
