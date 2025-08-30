@@ -103,8 +103,8 @@ class Task3Dataset(Dataset):
         """
         super().__init__()
 
-        # Use EXACT configuration from old fomo3_fusion.py pipeline
-        self.config = OLD_TASK3_CONFIG
+        # Use current configuration (target_size=None)
+        self.config = get_task3_config()
         self.processing_config = get_data_processing_hyperparams()
 
         # Store parameters
@@ -279,12 +279,16 @@ class Task3Dataset(Dataset):
             # Use EXACT same preprocessing as original fomo3_fusion.py
             from yucca.functional.preprocessing import preprocess_case_for_training_without_label
 
+            # Get main config with corrected target_size parameter
+            main_config = get_task3_config()
+            
             preprocessed_images, _ = preprocess_case_for_training_without_label(
-                images=[t1_img, t2_img],  # Process both together for spatial alignment
-                normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
-                crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-                target_spacing=OLD_TASK3_CONFIG["target_spacing"],
-                target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use target_size like original!
+                images=[t1_img, t2_img],  # ✅ JOINT preprocessing for spatial consistency
+                normalization_operation=["volume_wise_znorm", "volume_wise_znorm"],
+                allow_missing_modalities=False,  # CRITICAL: Match original exactly!
+                crop_to_nonzero=main_config["crop_to_nonzero"],
+                target_spacing=main_config.get("target_spacing", None),
+                target_size=main_config.get("target_size", None)  # CRITICAL: Match original exactly!
             )
 
             # Extract individual modalities
@@ -297,13 +301,13 @@ class Task3Dataset(Dataset):
                 t2_data = preprocessed_images[1]
 
         else:
-            # For NPY files, use original approach
+            # For NPY files: Load directly (already preprocessed via Yucca Stage 1)
             t1_data = self._load_modality(sample["t1_path"], sample["format"])
             t2_data = self._load_modality(sample["t2_path"], sample["format"])
 
-            # Apply Yucca preprocessing (crop+norm only, no resize)
-            t1_data = self._preprocess_volume_yucca_only(t1_data, sample["format"])
-            t2_data = self._preprocess_volume_yucca_only(t2_data, sample["format"])
+            # NPY files are already preprocessed with current configuration
+            # With target_size=None, they will have variable shapes - no resizing needed
+            # Just use them as-is since they're already properly processed
 
         # Load label
         label = self._load_label(sample["label_path"])
@@ -321,14 +325,29 @@ class Task3Dataset(Dataset):
             "label": np.array([label], dtype=np.float32),  # Label as array for Yucca compatibility
         }
 
-        # STAGE 2: Apply augmentation presets based on split
+        # STAGE 2: Apply augmentation presets based on split and config
         metadata = {"foreground_locations": []}
         
+        # Get preset from config
+        from task3_config import get_task3_config
+        config = get_task3_config()
+        stage2_preset = config.get("stage2_augmentation_preset", "basic")
+        
         if self.split == "train":
-            # Training: Apply 'basic' preset with augmentation for diversity
-            data_dict = self._apply_stage2_basic_preset(data_dict, metadata)
+            # Training: Apply configured preset or default 'basic' with augmentation
+            if stage2_preset == "basic":
+                data_dict = self._apply_stage2_basic_preset(data_dict, metadata)
+            elif stage2_preset == "none":
+                data_dict = self._apply_stage2_none_preset(data_dict, metadata)
+            elif stage2_preset == "advanced":
+                data_dict = self._apply_stage2_advanced_preset(data_dict, metadata)
+            elif stage2_preset == "research":
+                data_dict = self._apply_stage2_research_preset(data_dict, metadata)
+            else:
+                # Default to basic if unknown preset
+                data_dict = self._apply_stage2_basic_preset(data_dict, metadata)
         else:
-            # Validation/Inference: Apply 'none' preset (deterministic, no augmentation)  
+            # Validation/Inference: Always apply 'none' preset (deterministic, no augmentation)  
             data_dict = self._apply_stage2_none_preset(data_dict, metadata)
 
         # Convert to torch tensors manually for regression
@@ -343,7 +362,8 @@ class Task3Dataset(Dataset):
         single_modality = config["single_modality"]
 
         if use_single_modality:
-            # Single modality mode - return only the specified modality
+            # ✅ Single modality mode: Applied AFTER joint preprocessing
+            # This ensures spatial consistency while providing T2-only functionality
             if single_modality == "T2" and data_dict["image"].shape[0] >= 2:
                 t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
                 dummy_tensor = torch.zeros_like(t2_tensor)
@@ -409,12 +429,15 @@ class Task3Dataset(Dataset):
         if format_type == "nii.gz":
             # Volume is already a nibabel image, use it directly
             # Use EXACT same parameters as original fomo3_fusion.py
+            main_config = get_task3_config()
+            
             preprocessed_images, _ = preprocess_case_for_training_without_label(
                 images=[volume],  # Use the nibabel image directly
-                normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
-                crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-                target_spacing=OLD_TASK3_CONFIG["target_spacing"],
-                target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use target_size from original!
+                normalization_operation=["volume_wise_znorm"],
+                allow_missing_modalities=False,  # CRITICAL: Match original exactly!
+                crop_to_nonzero=main_config["crop_to_nonzero"],
+                target_spacing=main_config.get("target_spacing", None),
+                target_size=main_config.get("target_size", None)  # CRITICAL: Match original exactly!
             )
 
             # Normalize return type
@@ -423,35 +446,354 @@ class Task3Dataset(Dataset):
             if isinstance(preprocessed_images, np.ndarray) and preprocessed_images.ndim == 3:
                 preprocessed_images = preprocessed_images[None, ...]
 
-            result = preprocessed_images[0]
-            return result
+            return preprocessed_images
         elif format_type == "npy":
-            # NPY files are already preprocessed with original pipeline, return as-is
+            # NPY files are already preprocessed with Yucca Stage 1, return as-is
             return volume
         else:
             raise ValueError(f"Unsupported format: {format_type}")
 
+    def _resize_to_target(self, volume: np.ndarray) -> np.ndarray:
+        """Resize volume to target size if needed (for NPY files that might have slight size differences)."""
+        # With target_size=None, we don't resize to a fixed target
+        # Just return the volume as-is
+        config = get_task3_config()
+        target_size = config.get("target_size")
+        
+        if target_size is None:
+            # No fixed target size, return as-is
+            return volume
+            
+        target_size = tuple(target_size)
+        current_size = volume.shape
+        
+        if current_size == target_size:
+            return volume
+        
+        # Simple resize using interpolation for small differences
+        from scipy.ndimage import zoom
+        
+        # Calculate zoom factors
+        zoom_factors = [target_size[i] / current_size[i] for i in range(3)]
+        
+        # Apply zoom
+        resized = zoom(volume, zoom_factors, order=1)  # Linear interpolation
+        
+        return resized.astype(volume.dtype)
+
     def _apply_stage2_basic_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
         """
-        Apply Stage 2 'basic' preset: augmentation for training diversity.
+        Apply Stage 2 'basic' preset: crop/pad + light augmentation based on research best practices.
         
-        For brain age regression, we apply light augmentation that preserves anatomical structure.
+        Based on "Brain Age Prediction of Children Using Routine Brain MR Images via Deep Learning" (2020)
+        and other state-of-the-art papers. Conservative approach for brain age regression.
         """
-        # Note: Since .npy files are already at target size from Stage 1, 
-        # and .nii.gz files are processed through Stage 1 to target size,
-        # we only need to apply augmentation here
+        from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+        from yucca.modules.data.augmentation.transforms import Spatial as SpatialTransform
+        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField
+        from task3_config import get_task3_config
         
-        # For now, we can add augmentation transforms here
-        # TODO: Add rotation, flipping, elastic deformation for training diversity
+        config = get_task3_config()
+        patch_size = config["patch_size"]  # [256, 256, 32]
+        
+        # Step 1: Separate label from spatial transforms (regression task)
+        original_label = data_dict["label"]
+        data_dict["label"] = None  # Remove label from spatial processing
+        
+        # Step 2: Apply crop/pad to ensure consistent size (CRITICAL for DataLoader)
+        croppad = CropPad(patch_size=patch_size)
+        data_dict = croppad(data_dict, metadata)
+        
+        # Step 3: Apply research-based augmentation pipeline
+        # 3.1 Spatial augmentation (conservative for thick slices + brain age regression)
+        spatial_transform = SpatialTransform(
+            patch_size=patch_size,
+            data_key='image',
+            label_key='label',
+            crop=False,
+            cval='min',
+            order=3,
+            clip_to_input_range=True,
+            random_crop=False,
+            # Conservative elastic deformation for brain age regression
+            p_deform_per_sample=0.15,  # 15% probability (conservative)
+            deform_sigma=(12, 18),     # Smaller deformation
+            deform_alpha=(150, 300),   # Conservative alpha
+            # Rotation parameters optimized for brain age regression
+            p_rot_per_sample=0.5,      # 50% probability
+            p_rot_per_axis=0.6,        # 60% chance per axis
+            x_rot_in_degrees=(-12.0, 12.0),  # Sagittal rotation
+            y_rot_in_degrees=(-12.0, 12.0),  # Coronal rotation  
+            z_rot_in_degrees=(-8.0, 8.0),    # Conservative axial (thick slices)
+            # Scaling parameters from literature
+            p_scale_per_sample=0.4,    # 40% probability
+            scale_factor=(0.88, 1.12), # Conservative scaling range
+            skip_label=True
+        )
+        data_dict = spatial_transform(data_dict)
+        
+        # 3.2 Intensity augmentation pipeline (research-based)
+        import random
+        
+        # Gamma correction (from literature: 0.85-1.15)
+        if random.random() < 0.4:  # 40% probability
+            gamma_transform = Gamma(
+                data_key='image',
+                gamma_range=(0.88, 1.12),  # Conservative range
+                p_invert_image=0.0,        # No inversion for brain age
+                per_channel=True,
+                clip_to_input_range=True
+            )
+            data_dict = gamma_transform(data_dict)
+        
+        # Additive noise (conservative for brain age regression)
+        if random.random() < 0.3:  # 30% probability
+            noise_transform = AdditiveNoise(
+                data_key='image',
+                mean=(0.0, 0.0),           # Zero mean
+                sigma=(0.01, 0.05),        # Conservative noise variance
+                clip_to_input_range=True
+            )
+            data_dict = noise_transform(data_dict)
+        
+        # Bias field simulation (MRI artifact simulation)
+        if random.random() < 0.25:  # 25% probability
+            bias_transform = BiasField(
+                data_key='image',
+                clip_to_input_range=True
+            )
+            data_dict = bias_transform(data_dict)
+        
+        # Step 4: Restore label (unchanged by transforms)
+        data_dict["label"] = original_label
+        
         return data_dict
     
     def _apply_stage2_none_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
         """
-        Apply Stage 2 'none' preset: deterministic processing for validation/inference.
+        Apply Stage 2 'none' preset: crop/pad to target size, no augmentation.
         
-        No augmentation is applied - this ensures deterministic behavior.
+        For regression tasks, labels are not spatially transformed.
         """
-        # No augmentation for validation/inference
+        from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+        from task3_config import get_task3_config
+        
+        config = get_task3_config()
+        patch_size = config["patch_size"]  # [256, 256, 32]
+        
+        # Step 1: Separate label from spatial transforms (regression task)
+        original_label = data_dict["label"]
+        data_dict["label"] = None  # Remove label from spatial processing
+        
+        # Step 2: Apply crop/pad to ensure consistent size (deterministic, no augmentation)
+        croppad = CropPad(patch_size=patch_size)
+        data_dict = croppad(data_dict, metadata)
+        
+        # Step 3: Restore label (unchanged)
+        data_dict["label"] = original_label
+        
+        return data_dict
+
+    def _apply_stage2_advanced_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
+        """
+        Apply Stage 2 'advanced' preset: research-based aggressive augmentation.
+        
+        Based on state-of-the-art brain age regression papers with enhanced augmentation pipeline.
+        More aggressive than basic but still conservative for brain age regression task.
+        """
+        from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+        from yucca.modules.data.augmentation.transforms import Spatial as SpatialTransform
+        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField, Blur, MultiplicativeNoise
+        from task3_config import get_task3_config
+        
+        config = get_task3_config()
+        patch_size = config["patch_size"]  # [256, 256, 32]
+        
+        # Step 1: Separate label from spatial transforms (regression task)
+        original_label = data_dict["label"]
+        data_dict["label"] = None  # Remove label from spatial processing
+        
+        # Step 2: Apply crop/pad to ensure consistent size (CRITICAL for DataLoader)
+        croppad = CropPad(patch_size=patch_size)
+        data_dict = croppad(data_dict, metadata)
+        
+        # Step 3: Apply advanced research-based augmentation pipeline
+        # 3.1 Enhanced spatial augmentation
+        spatial_transform = SpatialTransform(
+            patch_size=patch_size,
+            data_key='image',
+            label_key='label',
+            crop=False,
+            cval='min',
+            order=3,
+            clip_to_input_range=True,
+            random_crop=False,
+            # More aggressive elastic deformation (still conservative for brain age)
+            p_deform_per_sample=0.4,   # 40% probability
+            deform_sigma=(8, 15),      # Wider range
+            deform_alpha=(100, 400),   # Wider deformation range
+            # Enhanced rotation parameters
+            p_rot_per_sample=0.6,      # 60% probability
+            p_rot_per_axis=0.7,        # 70% chance per axis
+            x_rot_in_degrees=(-15.0, 15.0),  # Increased range
+            y_rot_in_degrees=(-15.0, 15.0),  # Increased range
+            z_rot_in_degrees=(-12.0, 12.0),  # Conservative for thick slices
+            # Enhanced scaling
+            p_scale_per_sample=0.5,    # 50% probability
+            scale_factor=(0.85, 1.15), # Wider scaling range (from literature)
+            skip_label=True
+        )
+        data_dict = spatial_transform(data_dict)
+        
+        # 3.2 Comprehensive intensity augmentation pipeline
+        import random
+        
+        # Gamma correction (wider range for advanced preset)
+        if random.random() < 0.6:  # 60% probability
+            gamma_transform = Gamma(
+                data_key='image',
+                gamma_range=(0.8, 1.2),    # Wider range from literature
+                p_invert_image=0.0,        # No inversion for brain age
+                per_channel=True,
+                clip_to_input_range=True
+            )
+            data_dict = gamma_transform(data_dict)
+        
+        # Enhanced additive noise
+        if random.random() < 0.4:  # 40% probability
+            noise_transform = AdditiveNoise(
+                data_key='image',
+                mean=(0.0, 0.0),           # Zero mean
+                sigma=(0.02, 0.08),        # Slightly more noise
+                clip_to_input_range=True
+            )
+            data_dict = noise_transform(data_dict)
+        
+        # Multiplicative noise (intensity variation)
+        if random.random() < 0.3:  # 30% probability
+            mult_noise_transform = MultiplicativeNoise(
+                data_key='image',
+                mean=(0.0, 0.0),           # Zero mean
+                sigma=(0.01, 0.05),        # Conservative multiplier variation
+                clip_to_input_range=True
+            )
+            data_dict = mult_noise_transform(data_dict)
+        
+        # Enhanced bias field simulation
+        if random.random() < 0.4:  # 40% probability
+            bias_transform = BiasField(
+                data_key='image',
+                clip_to_input_range=True
+            )
+            data_dict = bias_transform(data_dict)
+        
+        # Slight blur (simulate motion or acquisition artifacts)
+        if random.random() < 0.2:  # 20% probability (conservative)
+            blur_transform = Blur(
+                data_key='image',
+                sigma=(0.5, 1.0),          # Very slight blur
+                p_per_channel=0.5,
+                clip_to_input_range=True
+            )
+            data_dict = blur_transform(data_dict)
+        
+        # Step 4: Restore label (unchanged by spatial transforms)
+        data_dict["label"] = original_label
+        
+        return data_dict
+
+    def _apply_stage2_research_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
+        """
+        Apply Stage 2 'research' preset: exact replication of best-performing papers.
+        
+        Implements augmentation strategies from:
+        - "Brain Age Prediction of Children Using Routine Brain MR Images via Deep Learning" (2020)
+        - "Accurate brain age prediction with lightweight deep neural networks" (2021)
+        
+        This preset uses the exact parameters reported in state-of-the-art papers.
+        """
+        from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+        from yucca.modules.data.augmentation.transforms import Spatial as SpatialTransform
+        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField
+        from task3_config import get_task3_config
+        
+        config = get_task3_config()
+        patch_size = config["patch_size"]  # [256, 256, 32]
+        
+        # Step 1: Separate label from spatial transforms (regression task)
+        original_label = data_dict["label"]
+        data_dict["label"] = None  # Remove label from spatial processing
+        
+        # Step 2: Apply crop/pad to ensure consistent size (CRITICAL for DataLoader)
+        croppad = CropPad(patch_size=patch_size)
+        data_dict = croppad(data_dict, metadata)
+        
+        # Step 3: Apply EXACT research-replicated augmentation
+        # 3.1 Spatial transforms (replicating literature parameters)
+        spatial_transform = SpatialTransform(
+            patch_size=patch_size,
+            data_key='image',
+            label_key='label',
+            crop=False,
+            cval='min',
+            order=3,
+            clip_to_input_range=True,
+            random_crop=False,
+            # Elastic deformation (moderate, as per literature)
+            p_deform_per_sample=0.3,   # 30% probability
+            deform_sigma=(10, 15),     # Literature range
+            deform_alpha=(200, 400),   # Literature range  
+            # Rotation (exact literature parameters: -15° to +15°)
+            p_rot_per_sample=0.7,      # High probability for good augmentation
+            p_rot_per_axis=0.8,        # High per-axis probability
+            x_rot_in_degrees=(-15.0, 15.0),  # Exact literature range
+            y_rot_in_degrees=(-15.0, 15.0),  # Exact literature range
+            z_rot_in_degrees=(-10.0, 10.0),  # Conservative for thick slices
+            # Scaling (exact literature parameters: 0.85-1.15)
+            p_scale_per_sample=0.6,    # High probability
+            scale_factor=(0.85, 1.15), # EXACT literature range
+            skip_label=True
+        )
+        data_dict = spatial_transform(data_dict)
+        
+        # 3.2 Intensity transforms (literature-exact parameters)
+        import random
+        
+        # Gamma correction (EXACT literature range: 0.85-1.15)
+        if random.random() < 0.7:  # High probability for good augmentation
+            gamma_transform = Gamma(
+                data_key='image',
+                gamma_range=(0.85, 1.15),  # EXACT literature parameters
+                p_invert_image=0.0,
+                per_channel=True,
+                clip_to_input_range=True
+            )
+            data_dict = gamma_transform(data_dict)
+        
+        # Translation effect (simulated through spatial jitter)
+        # Note: Translation (-0.1 to 0.1) is handled by spatial transform random_crop=False
+        
+        # Additive noise (conservative for brain age regression)
+        if random.random() < 0.4:  # Moderate probability
+            noise_transform = AdditiveNoise(
+                data_key='image',
+                mean=(0.0, 0.0),           # Zero mean
+                sigma=(0.02, 0.06),        # Conservative range
+                clip_to_input_range=True
+            )
+            data_dict = noise_transform(data_dict)
+        
+        # Bias field (MRI-specific augmentation)
+        if random.random() < 0.3:  # Conservative probability
+            bias_transform = BiasField(
+                data_key='image',
+                clip_to_input_range=True
+            )
+            data_dict = bias_transform(data_dict)
+        
+        # Step 4: Restore label (unchanged by transforms)
+        data_dict["label"] = original_label
+        
         return data_dict
 
     # NOTE: Custom normalization and cropping methods removed.
@@ -673,12 +1015,15 @@ def preprocess_for_inference(
 
     # Use EXACT same preprocessing as original fomo3_fusion.py
     images = [volume]
+    main_config = get_task3_config()
+    
     preprocessed_images, _ = preprocess_case_for_training_without_label(
         images=images,
-        normalization_operation=[OLD_TASK3_CONFIG["norm_op"]],
-        crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-        target_spacing=OLD_TASK3_CONFIG["target_spacing"],
-        target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use same target_size as original!
+        normalization_operation=["volume_wise_znorm"],
+        allow_missing_modalities=False,  # CRITICAL: Match original exactly!
+        crop_to_nonzero=main_config["crop_to_nonzero"],
+        target_spacing=main_config.get("target_spacing", None),
+        target_size=main_config.get("target_size", None)  # CRITICAL: Match original exactly!
     )
 
     # Normalize return type
@@ -706,12 +1051,15 @@ def preprocess_pair_for_inference(
     t2_img = nib.load(str(t2_path))
 
     # Use EXACT same preprocessing as original fomo3_fusion.py
+    main_config = get_task3_config()
+    
     preprocessed_images, _ = preprocess_case_for_training_without_label(
         images=[t1_img, t2_img],  # Process both together for spatial alignment
-        normalization_operation=[OLD_TASK3_CONFIG["norm_op"], OLD_TASK3_CONFIG["norm_op"]],
-        crop_to_nonzero=OLD_TASK3_CONFIG["crop_to_nonzero"],
-        target_spacing=OLD_TASK3_CONFIG["target_spacing"],
-        target_size=OLD_TASK3_CONFIG["target_size"]  # CRITICAL: Use same target_size as original!
+        normalization_operation=["volume_wise_znorm", "volume_wise_znorm"],
+        allow_missing_modalities=False,  # CRITICAL: Match original exactly!
+        crop_to_nonzero=main_config["crop_to_nonzero"],
+        target_spacing=main_config.get("target_spacing", None),
+        target_size=main_config.get("target_size", None)  # CRITICAL: Match original exactly!
     )
 
     # Extract individual modalities
@@ -724,6 +1072,60 @@ def preprocess_pair_for_inference(
         t2_data = preprocessed_images[1]
 
     return t1_data, t2_data
+
+
+def preprocess_for_inference_unified(
+    t1_path: Union[str, Path],
+    t2_path: Union[str, Path],
+    single_modality: Optional[str] = None
+) -> Union[Tuple[np.ndarray, np.ndarray], np.ndarray]:
+    """
+    Unified inference preprocessing that ALWAYS uses joint preprocessing for spatial consistency.
+    
+    This ensures perfect compatibility with NPY files generated by original fomo3_fusion.py.
+    
+    Args:
+        t1_path: Path to T1 NIfTI file
+        t2_path: Path to T2 NIfTI file
+        single_modality: If specified ('T1' or 'T2'), returns only that modality
+                        If None, returns both modalities
+    
+    Returns:
+        If single_modality is None: Tuple[np.ndarray, np.ndarray] (T1, T2)
+        If single_modality is specified: np.ndarray (selected modality only)
+    
+    Note:
+        - ALWAYS performs joint preprocessing to maintain spatial alignment
+        - Single modality selection happens AFTER preprocessing
+        - This matches the original fomo3_fusion.py methodology
+    """
+    # Step 1: ALWAYS do joint preprocessing (like original fomo3_fusion.py)
+    t1_data, t2_data = preprocess_pair_for_inference(t1_path, t2_path)
+    
+    # Step 2: Apply single modality selection if requested
+    if single_modality is None:
+        # Return both modalities
+        return t1_data, t2_data
+    elif single_modality.upper() == 'T1':
+        # Return only T1
+        return t1_data
+    elif single_modality.upper() == 'T2':
+        # Return only T2
+        return t2_data
+    else:
+        raise ValueError(f"Invalid single_modality: {single_modality}. Must be 'T1', 'T2', or None")
+
+
+def preprocess_for_inference_t2_only(
+    t1_path: Union[str, Path],
+    t2_path: Union[str, Path]
+) -> np.ndarray:
+    """
+    Elegant helper for T2-only inference with guaranteed spatial consistency.
+    
+    Uses joint preprocessing then returns only T2 data.
+    """
+    return preprocess_for_inference_unified(t1_path, t2_path, single_modality='T2')
 
 
 

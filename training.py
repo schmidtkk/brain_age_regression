@@ -272,11 +272,54 @@ class CheckpointMetricsCallback(Callback):
         """Update best checkpoint and metrics file after ALL validation is complete."""
         current_epoch = trainer.current_epoch
         
+        # CRITICAL FIX: Simplified sanity check detection to avoid false positives
+        
+        # Only check if this is a sanity check based on trainer state, not epoch number
+        # Lightning's sanity check happens before real training starts
+        is_sanity_check = trainer.sanity_checking if hasattr(trainer, 'sanity_checking') else False
+        
+        if is_sanity_check:
+            logger.info(f"Skipping checkpoint update during Lightning sanity check")
+            return
+        
+        # Additional check: if validation outputs exist and look like sanity check
+        if hasattr(pl_module, 'validation_outputs') and pl_module.validation_outputs:
+            total_samples = sum(len(output['predictions_denorm']) if output['predictions_denorm'].dim() > 0 
+                               else 1 for output in pl_module.validation_outputs)
+            if total_samples < 10:  # Very small validation set indicates sanity check
+                logger.info(f"Skipping checkpoint update during sanity check ({total_samples} samples)")
+                return
+        
         # Get current validation MAE - this should now be available after Lightning module processing
-        current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=True)
+        current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=False)
+        
         if current_mae == 0.0:
-            logger.error("val/mae metric not found for checkpoint callback! This may cause incorrect checkpoint behavior.")
-            current_mae = float('inf')  # Force no improvement
+            # Try to wait briefly for the metric to be available and check multiple sources
+            import time
+            time.sleep(0.1)  # Brief wait
+            
+            # Try callback_metrics again
+            current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=False)
+            
+            # Try logged_metrics as backup
+            if current_mae == 0.0 and hasattr(trainer, 'logged_metrics'):
+                current_mae = safe_get_metric(trainer.logged_metrics, 'val/mae', 'logged_metrics', warn_missing=False)
+                
+            # Try progress_bar_metrics as another backup
+            if current_mae == 0.0 and hasattr(trainer, 'progress_bar_metrics'):
+                current_mae = safe_get_metric(trainer.progress_bar_metrics, 'val/mae', 'progress_bar_metrics', warn_missing=False)
+                
+        if current_mae == 0.0:
+            logger.warning(f"val/mae metric still not available at epoch {current_epoch} - trying val/loss as fallback")
+            # Fallback to validation loss if MAE not available
+            current_mae = safe_get_metric(trainer.callback_metrics, 'val/loss', 'checkpoint_callback', warn_missing=True)
+            if current_mae == 0.0:
+                logger.error("No validation metrics available - skipping checkpoint update")
+                return
+            else:
+                logger.info(f"Using val/loss={current_mae:.4f} as checkpoint metric")
+        else:
+            logger.info(f"Found val/mae={current_mae:.4f} for checkpoint evaluation")
 
         # Get all current metrics with safe access
         train_loss = safe_get_metric(trainer.callback_metrics, 'train/loss', 'checkpoint_callback', warn_missing=False)
@@ -359,14 +402,13 @@ class SampleVisualizationCallback(Callback):
 
     @rank_zero_only
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
-        """Save sample visualization to vis folder at the start of first training batch."""
+        """Save sample visualization to visualizations folder at the start of first training batch."""
         # Only process for first batch of first epoch and only once
         if not self.sample_logged and trainer.current_epoch == 0 and batch_idx == 0:
-            # Create vis directory if output_dir is provided
+            # Create visualizations directory if output_dir is provided
             if self.output_dir:
-                vis_dir = self.output_dir / "vis"
-                vis_dir.mkdir(parents=True, exist_ok=True)
-                vis_file = vis_dir / "sample_visualization.txt"
+                # output_dir is now already the visualizations directory
+                vis_file = self.output_dir / "sample_visualization.txt"
             else:
                 vis_file = None
 
@@ -736,6 +778,9 @@ class TrainingMetricsPlotCallback(Callback):
         self.epoch_metrics['encoder_lrs'].append(encoder_lr)
         self.epoch_metrics['head_lrs'].append(head_lr)
 
+        # Update plot after training epoch ends (when both train and val metrics are available)
+        self._update_plot()
+
     @rank_zero_only
     def on_validation_epoch_end(self, trainer, pl_module):
         """Collect validation metrics at the end of each epoch."""
@@ -762,8 +807,7 @@ class TrainingMetricsPlotCallback(Callback):
         self.epoch_metrics['val_losses'][current_epoch] = val_loss
         self.epoch_metrics['val_maes'][current_epoch] = val_mae
 
-        # Update plot every epoch
-        self._update_plot()
+        # Don't update plot here - wait for training epoch to end
 
     def _smooth_data(self, data: List[float], window_size: int) -> List[float]:
         """Apply moving average smoothing to data."""
@@ -1206,9 +1250,9 @@ class Task3LightningModule(L.LightningModule):
         is_sanity_check = total_samples < 10  # Heuristic: < 10 samples likely sanity check
         
         if is_sanity_check:
-            logger.info(f"Sanity check validation detected ({total_samples} samples) - skipping detailed metrics")
-            # Still compute basic metrics for Lightning, but don't log extensively
-            # Use first batch's metrics as placeholder
+            logger.info(f"Sanity check validation detected ({total_samples} samples) - computing metrics but not for checkpointing")
+            
+            # Compute sanity check metrics for logging only (not for Lightning/callbacks)
             first_output = self.validation_outputs[0]
             pred_denorm = first_output['predictions_denorm']
             targ_denorm = first_output['targets_denorm']
@@ -1218,19 +1262,11 @@ class Task3LightningModule(L.LightningModule):
                 targ_denorm = targ_denorm.unsqueeze(0)
             
             sanity_mae = F.l1_loss(pred_denorm, targ_denorm)
-            sanity_rmse = torch.sqrt(F.mse_loss(pred_denorm, targ_denorm))
             
-            # Log minimal metrics for sanity check
-            self.log('val/mae', sanity_mae, prog_bar=True, on_step=False, on_epoch=True)
-            self.log('val/rmse', sanity_rmse, prog_bar=True, on_step=False, on_epoch=True)
-            
-            # Force sync for callbacks
-            if hasattr(self.trainer, 'callback_metrics'):
-                self.trainer.callback_metrics['val/mae'] = sanity_mae
-            
+            # Log only for user information, DO NOT set callback_metrics during sanity check
             logger.info(f"Sanity check MAE: {sanity_mae:.4f} years (not indicative of model performance)")
             
-            # Clear outputs and return early
+            # Clear validation outputs to avoid confusion
             self.validation_outputs.clear()
             return
             
@@ -1275,12 +1311,15 @@ class Task3LightningModule(L.LightningModule):
         # Log TRUE metrics - these are the authoritative values for callbacks
         # Note: These are computed on denormalized ages (actual years) for interpretability
         logger.info(f"Logging val/mae={true_mae:.4f} years (denormalized) to Lightning...")
-        self.log('val/mae', true_mae, prog_bar=True, on_step=False, on_epoch=True)
-        self.log('val/rmse', true_rmse, prog_bar=True, on_step=False, on_epoch=True)
-        self.log('val/mse', true_mse, prog_bar=False, on_step=False, on_epoch=True)
-        self.log('val/correlation', correlation, prog_bar=False, on_step=False, on_epoch=True)
-        self.log('val/r2', r2, prog_bar=False, on_step=False, on_epoch=True)
-        self.log('val/num_samples', len(all_predictions_denorm), prog_bar=False, on_step=False, on_epoch=True)
+        
+        # CRITICAL: Use sync_dist=False to avoid distributed issues and immediate availability
+        # Also use logger=False to prevent double logging but ensure callback availability
+        self.log('val/mae', true_mae, prog_bar=True, on_step=False, on_epoch=True, sync_dist=False, logger=True)
+        self.log('val/rmse', true_rmse, prog_bar=True, on_step=False, on_epoch=True, sync_dist=False, logger=True)
+        self.log('val/mse', true_mse, prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
+        self.log('val/correlation', correlation, prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
+        self.log('val/r2', r2, prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
+        self.log('val/num_samples', len(all_predictions_denorm), prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
         
         # Also compute normalized metrics for comparison with training loss
         all_predictions_norm = torch.stack([output['predictions_norm'] for output in self.validation_outputs for pred in output['predictions_norm']])
@@ -1288,12 +1327,19 @@ class Task3LightningModule(L.LightningModule):
         normalized_mae = F.l1_loss(all_predictions_norm, all_targets_norm)
         
         # Log normalized metrics (same scale as training loss) for debugging
-        self.log('val/mae_normalized', normalized_mae, prog_bar=False, on_step=False, on_epoch=True)
+        self.log('val/mae_normalized', normalized_mae, prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
         
-        # Force sync to ensure metrics are available to callbacks immediately
+        # CRITICAL: Force immediate sync to ensure metrics are available to callbacks
+        # This must happen BEFORE callbacks are triggered
         if hasattr(self.trainer, 'callback_metrics'):
-            self.trainer.callback_metrics['val/mae'] = true_mae
-            logger.info(f"Forced val/mae into callback_metrics: {true_mae:.4f}")
+            self.trainer.callback_metrics['val/mae'] = true_mae.detach().cpu() if hasattr(true_mae, 'detach') else true_mae
+            self.trainer.callback_metrics['val/rmse'] = true_rmse.detach().cpu() if hasattr(true_rmse, 'detach') else true_rmse
+            logger.info(f"Forced val/mae={true_mae:.4f} into callback_metrics")
+            
+        # Also force into logged_metrics for immediate availability
+        if hasattr(self.trainer, 'logged_metrics'):
+            self.trainer.logged_metrics['val/mae'] = true_mae.detach().cpu() if hasattr(true_mae, 'detach') else true_mae
+            self.trainer.logged_metrics['val/rmse'] = true_rmse.detach().cpu() if hasattr(true_rmse, 'detach') else true_rmse
         
         logger.info(f"Validation metrics (Epoch {self.current_epoch}):")
         logger.info(f"  Samples: {len(all_predictions_denorm)}")
@@ -1507,6 +1553,16 @@ def train_single_fold(
     fold_dir = Path(output_dir)
     fold_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create semantic subdirectories for organized output
+    models_dir = fold_dir / "models"            # Model checkpoints (best, latest)
+    metrics_dir = fold_dir / "metrics"          # Training plots and metrics
+    tensorboard_dir = fold_dir / "tensorboard"  # TensorBoard logs  
+    visualizations_dir = fold_dir / "visualizations"  # Sample visualizations
+    
+    # Create all directories
+    for directory in [models_dir, metrics_dir, tensorboard_dir, visualizations_dir]:
+        directory.mkdir(parents=True, exist_ok=True)
+
     # Create datasets (filter by subjects in this fold)
     train_subjects = fold_split["train_subjects"]
     val_subjects = fold_split["val_subjects"]
@@ -1539,18 +1595,16 @@ def train_single_fold(
     # Create model
     model = Task3LightningModule(config, use_pretrained=use_pretrained)
 
-    # Create checkpoints directory
-    checkpoints_dir = fold_dir / "checkpoints"
-    checkpoints_dir.mkdir(parents=True, exist_ok=True)
-
-    # Setup callbacks
+    # Setup callbacks with organized directories
+    # IMPORTANT: Order matters! CheckpointMetricsCallback should come AFTER other callbacks
+    # so that validation metrics are fully logged before checkpoint decisions are made
     callbacks = [
-        CheckpointMetricsCallback(checkpoints_dir),  # Custom checkpoint and metrics management
         LearningRateMonitor(logging_interval="epoch"),
         TrainingMonitorCallback(log_every_n_epochs=config["log_every_n_epochs"] if config else 1),  # Custom training monitoring
-        SampleVisualizationCallback(fold_dir),  # Debug tool for sample visualization
+        SampleVisualizationCallback(visualizations_dir),  # Sample visualizations in visualizations/
         AgeNormalizationCallback(),  # Age normalization monitoring
-        TrainingMetricsPlotCallback(plot_dir=fold_dir / "checkpoints", plot_every_n_epochs=config["plot_every_n_epochs"], smooth_window=10)  # Add plotting callback
+        TrainingMetricsPlotCallback(plot_dir=metrics_dir, plot_every_n_epochs=config["plot_every_n_epochs"], smooth_window=10),  # Training plots in metrics/
+        CheckpointMetricsCallback(models_dir),  # Model checkpoints in models/ - LAST so metrics are available
     ]
 
     # Add additional callbacks if provided
@@ -1570,10 +1624,11 @@ def train_single_fold(
     
     # Use context manager to ensure isolated logging for this fold
     with fold_specific_logging(log_file, logger):
-        # Setup tensorboard logger
+        # Setup tensorboard logger with clean directory structure (no double-nesting)
         tensorboard_logger = TensorBoardLogger(
-            save_dir=fold_dir / "logs",
-            name=f"fold_{fold_idx + 1}"
+            save_dir=tensorboard_dir,
+            name="",  # Empty name to avoid extra nested folders
+            version=None  # Avoid version_0 subdirectory
         )
 
         # Get max epochs from config
@@ -1588,6 +1643,7 @@ def train_single_fold(
             accelerator="gpu",
             devices=1,
             gradient_clip_val=config["gradient_clip_val"],
+            enable_checkpointing=False,  # Disable Lightning's automatic checkpointing - we use custom CheckpointMetricsCallback
             # Removed log_every_n_steps for epoch-based logging
         )
 
@@ -1601,7 +1657,7 @@ def train_single_fold(
             "fold_idx": fold_idx,
             "best_val_mae": float(best_metrics.get("val/mae", float('inf'))),
             "best_val_rmse": float(best_metrics.get("val/rmse", float('inf'))),
-            "checkpoint_path": str(checkpoints_dir / "best" / "best.ckpt")  # Best checkpoint path
+            "checkpoint_path": str(models_dir / "best" / "best.ckpt")  # Best checkpoint path in models/
         }
 
         logger.info(f"Fold {fold_idx + 1} completed - MAE: {fold_results['best_val_mae']:.3f}")

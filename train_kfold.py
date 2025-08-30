@@ -215,11 +215,11 @@ def setup_output_directory(args) -> Path:
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Create subdirectories
-    (output_dir / "folds").mkdir(exist_ok=True)
-    (output_dir / "logs").mkdir(exist_ok=True)
-    (output_dir / "analysis").mkdir(exist_ok=True)
-
+    # Create semantic subdirectories with clear purpose
+    (output_dir / "folds").mkdir(exist_ok=True)        # Individual fold results
+    (output_dir / "analysis").mkdir(exist_ok=True)     # Cross-fold analysis and plots
+    (output_dir / "logs").mkdir(exist_ok=True)         # Experiment-level logs only
+    
     return output_dir
 
 

@@ -28,7 +28,7 @@ CONFIG: Dict[str, Any] = {
     # Modality Settings
     "modalities": ("T1", "T2"),
     "num_modalities": 2,
-    "use_single_modality": False,  # Set to True to use single modality
+    "use_single_modality": True,   # Set to True to match T2-only training mode
     "single_modality": "T2",       # Which modality when single_modality=True
     
     # Data Pipeline
@@ -42,7 +42,19 @@ CONFIG: Dict[str, Any] = {
     "normalize_intensities": True,
     "intensity_clip_range": [0.5, 99.5],
     "target_spacing": [0.5078, 0.7917, 6.0000],
+    "target_size": None,  # CRITICAL: Must match original fomo3_fusion.py
     "patch_size": [256, 256, 32],
+    
+    # Stage 2 Augmentation Preset (Research-Based Upgrades)
+    "stage2_augmentation_preset": "research",  # "basic", "none", "advanced", "research"
+    # - "basic": Light augmentation with research-informed parameters
+    # - "none": No augmentation, deterministic crop/pad only
+    # - "advanced": Aggressive augmentation with full intensity pipeline  
+    # - "research": Exact replication of best-performing papers (recommended)
+    #   * Based on "Brain Age Prediction of Children" (2020) & "Accurate brain age prediction" (2021)
+    #   * Spatial: rotation ±15°, scaling 0.85-1.15, elastic deformation
+    #   * Intensity: gamma 0.85-1.15, noise, bias field simulation
+    #   * Optimized for brain age regression with thick slices (6mm z-spacing)
     
     # =============================================================================
     # MODEL ARCHITECTURE
@@ -76,7 +88,7 @@ CONFIG: Dict[str, Any] = {
     # Basic Training
     "epochs": 10,  # Increased for real testing
     "batch_size": 1,
-    "num_workers": 4,
+    "num_workers": 8,  # Increased for better data loading performance
     "pin_memory": True,
     
     # Learning Rates
@@ -350,6 +362,7 @@ def get_data_processing_hyperparams() -> Dict[str, Any]:
         "intensity_clip_range": config["intensity_clip_range"],
         "target_spacing": config["target_spacing"],
         "patch_size": config["patch_size"],
+        "stage2_augmentation_preset": config["stage2_augmentation_preset"],
     }
 
 

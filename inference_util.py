@@ -18,8 +18,10 @@ from dataclasses import dataclass
 import logging
 from glob import glob
 
-from task3_config import get_task3_config
-from preprocessing import load_nifti_pair, preprocess_for_inference, discover_subjects
+from task3_config import CONFIG
+from config_adapter import load_model_config_from_checkpoint_path
+from training import Task3LightningModule
+from preprocessing import load_nifti_pair, preprocess_pair_for_inference, discover_subjects
 from model import create_model_with_pretrained_weights
 
 # Setup logging
@@ -94,20 +96,21 @@ def load_trained_model(
         device = "cuda" if torch.cuda.is_available() else "cpu"
 
     try:
-        # Load checkpoint
+        # Load checkpoint using Lightning module (same as verification script)
         logger.info(f"Loading checkpoint from: {checkpoint_path}")
-        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-        # Create model
-        model = create_model_with_pretrained_weights()
-
-        # Load state dict
-        if "state_dict" in checkpoint:
-            state_dict = checkpoint["state_dict"]
-        else:
-            state_dict = checkpoint
-
-        model.load_state_dict(state_dict, strict=False)
+        
+        # Try to load with adapted config first (same as verification script)
+        try:
+            adapted_config = load_model_config_from_checkpoint_path(Path(checkpoint_path))
+            model = Task3LightningModule.load_from_checkpoint(
+                str(checkpoint_path),
+                config=adapted_config,
+                strict=False
+            )
+        except Exception as e:
+            logger.warning(f"Failed to load with adapted config: {e}")
+            model = Task3LightningModule.load_from_checkpoint(str(checkpoint_path))
+        
         model = model.to(device)
         model.eval()
 
@@ -545,15 +548,11 @@ def run_inference_on_subject(
         if not os.path.exists(subject_data["t2_path"]):
             raise FileNotFoundError(f"T2 file not found: {subject_data['t2_path']}")
             
-        # Load NIfTI files
-        t1_img, t2_img = load_nifti_pair(
+        # Load and preprocess NIfTI files as a pair (same as training)
+        t1_processed, t2_processed = preprocess_pair_for_inference(
             subject_data["t1_path"],
             subject_data["t2_path"]
         )
-
-        # Preprocess
-        t1_processed = preprocess_for_inference(t1_img, config.target_size)
-        t2_processed = preprocess_for_inference(t2_img, config.target_size)
 
     elif subject_data["format"] == "npy":
         # Validate paths exist
