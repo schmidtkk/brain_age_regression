@@ -6,12 +6,17 @@ with T1/T2 dual-modality support, 5-fold cross-validation, and consistent prepro
 """
 
 from .task3_config import (
-    get_task3_config,
+    get_config,
+    get_task3_config,  # Backward compatibility
+    validate_config,
+    normalize_age,
+    denormalize_age,
+    print_config_summary,
+    # Legacy accessors (simplified)
     get_model_hyperparams,
     get_training_hyperparams,
     get_optimization_hyperparams,
-    get_data_processing_hyperparams,
-    print_task3_config_summary
+    get_data_processing_hyperparams
 )
 
 from .preprocessing import (
@@ -42,13 +47,18 @@ from .inference_util import (
 )
 
 __all__ = [
-    # Configuration
+    # Configuration (simplified)
+    "get_config",
     "get_task3_config",
+    "validate_config", 
+    "normalize_age",
+    "denormalize_age",
+    "print_config_summary",
+    # Legacy accessors
     "get_model_hyperparams",
     "get_training_hyperparams",
     "get_optimization_hyperparams",
     "get_data_processing_hyperparams",
-    "print_task3_config_summary",
 
     # Data processing
     "Task3Dataset",

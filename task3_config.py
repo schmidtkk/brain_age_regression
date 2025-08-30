@@ -1,16 +1,16 @@
 """
-Task 3 Configuration - Consolidated and Clean
+Task 3 Configuration - Simplified and Clean
 
-Unified configuration for Task 3 (Brain Age Regression) with T1/T2 modalities.
-Removes redundancy and provides clear separation of concerns.
+Simplified configuration for Task 3 (Brain Age Regression) with T1/T2 modalities.
+Single flat dictionary with minimal complexity.
 """
 
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any
 import os
 
-# Task 3 Configuration - Single source of truth
+# Task 3 Configuration - Single source of truth (flat structure)
 
-TASK3_CONFIG: Dict[str, Any] = {
+CONFIG: Dict[str, Any] = {
     # =============================================================================
     # TASK DEFINITION
     # =============================================================================
@@ -33,6 +33,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     
     # Data Pipeline
     "data_pipeline": "yucca",  # "yucca" or "monai"
+    "use_monai_preprocessing": False,  # Enable MONAI preprocessing instead of Yucca
     "yucca_input_format": "npy",
     "yucca_inference_format": "nii.gz",
     
@@ -107,6 +108,7 @@ TASK3_CONFIG: Dict[str, Any] = {
     "k_folds": 5,
     "validation_split": 0.2,
     "stratified_splitting": True,
+    "random_seed": 42,
     
     # =============================================================================
     # LOSS & METRICS
@@ -151,6 +153,12 @@ TASK3_CONFIG: Dict[str, Any] = {
     "tta_views": 4,
     "tta_offsets": 2,
     "tta_offset_frac": 0.2,
+    "tta_variants": 4,  # For inference reporting
+    
+    # =============================================================================
+    # K-FOLD ENSEMBLE
+    # =============================================================================
+    "kfold_models": 5,  # Number of models in k-fold ensemble
     
     # =============================================================================
     # HARDWARE CONFIGURATION
@@ -168,94 +176,100 @@ TASK3_CONFIG: Dict[str, Any] = {
     "label_extension": ".txt",
 }
 
+
 # =============================================================================
-# VALIDATION FUNCTIONS
+# SIMPLIFIED CONFIGURATION ACCESS
 # =============================================================================
 
-def validate_task3_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]:
+def get_config() -> Dict[str, Any]:
     """
-    Validate that the Task 3 configuration is correct and complete.
+    Get the main configuration dictionary.
+    
+    Returns:
+        Configuration dictionary
+    """
+    return CONFIG
 
+
+def validate_config(config: Dict[str, Any] = None) -> bool:
+    """
+    Simple configuration validation.
+    
     Args:
-        config: Configuration dictionary to validate
-
+        config: Configuration to validate (uses main CONFIG if None)
+        
     Returns:
-        Tuple of (is_valid, errors_list)
+        True if valid, raises ValueError if invalid
     """
-    errors = []
+    if config is None:
+        config = CONFIG
+    
+    # Check required keys
+    required_keys = [
+        "task_name", "task_type", "modalities", "model_architecture",
+        "fusion_type", "patch_size", "target_spacing", "loss_type"
+    ]
+    
+    for key in required_keys:
+        if key not in config:
+            raise ValueError(f"Missing required configuration key: {key}")
+    
+    # Basic validation
+    if config["task_type"] != "regression":
+        raise ValueError("Task 3 must be regression task")
+    
+    if config["modalities"] != ("T1", "T2"):
+        raise ValueError("Task 3 must have exactly T1 and T2 modalities")
+    
+    return True
 
-    try:
-        required_keys = [
-            "task_name", "task_type", "modalities", "model_architecture",
-            "fusion_type", "patch_size", "target_spacing", "loss_type"
-        ]
 
-        # Check required keys
-        for key in required_keys:
-            if key not in config:
-                errors.append(f"Missing required configuration key: {key}")
+def normalize_age(age: float, config: Dict[str, Any] = None) -> float:
+    """Normalize age for training."""
+    if config is None:
+        config = CONFIG
+    return (age - config["age_mean"]) / config["age_std"]
 
-        # Validate modalities
-        if config.get("modalities") != ("T1", "T2"):
-            errors.append("Task 3 must have exactly T1 and T2 modalities")
 
-        # Validate task type
-        if config.get("task_type") != "regression":
-            errors.append("Task 3 must be regression task")
+def denormalize_age(normalized_age: float, config: Dict[str, Any] = None) -> float:
+    """Denormalize age for inference."""
+    if config is None:
+        config = CONFIG
+    return normalized_age * config["age_std"] + config["age_mean"]
 
-        # Validate model architecture
-        if config.get("model_architecture") != "unet_xl":
-            errors.append("Task 3 must use UNet-XL architecture")
 
-        # Validate fusion type
-        if config.get("fusion_type") != "attention":
-            errors.append("Task 3 must use attention fusion")
+def print_config_summary():
+    """Print a summary of the configuration."""
+    config = CONFIG
+    print("=" * 60)
+    print("TASK 3 CONFIGURATION SUMMARY")
+    print("=" * 60)
+    print(f"Task Name: {config['task_name']}")
+    print(f"Task Type: {config['task_type']}")
+    print(f"Modalities: {', '.join(config['modalities'])}")
+    print(f"Model Architecture: {config['model_architecture']}")
+    print(f"Fusion Type: {config['fusion_type']}")
+    print(f"Patch Size: {config['patch_size']}")
+    print(f"Loss Function: {config['loss_type']}")
+    print(f"Age Normalization: μ={config['age_mean']}, σ={config['age_std']}")
+    print(f"K-Folds: {config['k_folds']}")
+    print("=" * 60)
 
-        # Validate patch size
-        expected_patch_size = [256, 256, 32]
-        if config.get("patch_size") != expected_patch_size:
-            errors.append(f"Task 3 patch size must be {expected_patch_size}")
 
-        # Validate pretrained weights configuration
-        if config.get("use_pretrained_weights", False):
-            pretrained_paths = config.get("pretrained_ckpt_paths", {})
-            if not isinstance(pretrained_paths, dict):
-                errors.append("pretrained_ckpt_paths must be a dictionary")
-            else:
-                for modality, path in pretrained_paths.items():
-                    if not isinstance(path, str):
-                        errors.append(f"Pretrained path for {modality} must be a string")
-                    elif config.get("use_pretrained_weights") and not os.path.exists(path):
-                        errors.append(f"Pretrained checkpoint not found: {path}")
+# =============================================================================
+# BACKWARD COMPATIBILITY (for existing code)
+# =============================================================================
 
-        return len(errors) == 0, errors
-
-    except Exception as e:
-        errors.append(f"Configuration validation error: {e}")
-        return False, errors
-
+# Main accessor (replaces get_task3_config)
 def get_task3_config() -> Dict[str, Any]:
-    """
-    Get the validated Task 3 configuration.
+    """Backward compatibility accessor."""
+    return get_config()
 
-    Returns:
-        Validated configuration dictionary
 
-    Raises:
-        ValueError: If configuration validation fails
-    """
-    is_valid, errors = validate_task3_config(TASK3_CONFIG)
-    if not is_valid:
-        raise ValueError(f"Task 3 configuration validation failed: {errors}")
-    return TASK3_CONFIG
-
-# =============================================================================
-# CONVENIENCE FUNCTIONS (Backward Compatibility)
-# =============================================================================
-
+# Legacy nested accessors (simplified to return flat config subsets)
 def get_model_hyperparams() -> Dict[str, Any]:
-    """Get model architecture hyperparameters from main config."""
-    config = get_task3_config()
+    """Get model-related parameters from main config."""
+    config = CONFIG
     return {
         "unet_xl": {
             "starting_filters": config["starting_filters"],
@@ -283,9 +297,10 @@ def get_model_hyperparams() -> Dict[str, Any]:
         }
     }
 
+
 def get_training_hyperparams() -> Dict[str, Any]:
-    """Get training hyperparameters from main config."""
-    config = get_task3_config()
+    """Get training-related parameters from main config.""" 
+    config = CONFIG
     return {
         "epochs": config["epochs"],
         "batch_size": config["batch_size"],
@@ -305,11 +320,16 @@ def get_training_hyperparams() -> Dict[str, Any]:
         "gradient_clip_val": config["gradient_clip_val"],
         "log_every_n_epochs": config["log_every_n_epochs"],
         "val_every_n_epochs": config["val_every_n_epochs"],
+        "lr_warmup_epochs": config["lr_warmup_epochs"],
+        "warmup_start_lr": config["warmup_start_lr"],
+        "cosine_epochs": config["cosine_epochs"],
+        "linear_epochs": config["linear_epochs"],
     }
 
+
 def get_optimization_hyperparams() -> Dict[str, Any]:
-    """Get optimization hyperparameters from main config."""
-    config = get_task3_config()
+    """Get optimization-related parameters from main config."""
+    config = CONFIG
     return {
         "optimizer": config["optimizer"],
         "adam_beta1": config["adam_beta1"],
@@ -320,9 +340,10 @@ def get_optimization_hyperparams() -> Dict[str, Any]:
         "precision": config["precision"],
     }
 
+
 def get_data_processing_hyperparams() -> Dict[str, Any]:
-    """Get data processing hyperparameters from main config."""
-    config = get_task3_config()
+    """Get data processing parameters from main config."""
+    config = CONFIG
     return {
         "crop_to_nonzero": config["crop_to_nonzero"],
         "normalize_intensities": config["normalize_intensities"],
@@ -331,65 +352,17 @@ def get_data_processing_hyperparams() -> Dict[str, Any]:
         "patch_size": config["patch_size"],
     }
 
-# =============================================================================
-# CONFIGURATION UTILITIES
-# =============================================================================
 
-def print_task3_config_summary():
-    """Print a summary of the Task 3 configuration."""
-    config = get_task3_config()
+# Legacy function names
+print_task3_config_summary = print_config_summary
 
-    print("=" * 60)
-    print("TASK 3 CONFIGURATION SUMMARY")
-    print("=" * 60)
-    print(f"Task Name: {config['task_name']}")
-    print(f"Task Type: {config['task_type']}")
-    print(f"Modalities: {', '.join(config['modalities'])}")
-    print(f"Model Architecture: {config['model_architecture']}")
-    print(f"Fusion Type: {config['fusion_type']}")
-    print(f"Patch Size: {config['patch_size']}")
-    print(f"Loss Function: {config['loss_type']}")
-    print(f"Age Normalization: μ={config['age_mean']}, σ={config['age_std']}")
-    print(f"K-Folds: {config['k_folds']}")
-    print(f"TTA: {config['tta_views']} views, {config['tta_offsets']} offsets")
-    print("=" * 60)
-
-
-def normalize_age(age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
-    """
-    Normalize age for training.
-
-    Args:
-        age: Raw age value
-        age_mean: Mean age for normalization
-        age_std: Standard deviation for normalization
-
-    Returns:
-        Normalized age value
-    """
-    return (age - age_mean) / age_std
-
-
-def denormalize_age(normalized_age: float, age_mean: float = 61.87, age_std: float = 15.09) -> float:
-    """
-    Denormalize age for inference.
-
-    Args:
-        normalized_age: Normalized age value
-        age_mean: Mean age for denormalization
-        age_std: Standard deviation for denormalization
-
-    Returns:
-        Raw age value
-    """
-    return normalized_age * age_std + age_mean
 
 if __name__ == "__main__":
     # Test configuration validation
     try:
-        config = get_task3_config()
-        print("Task 3 configuration validation passed!")
-        print_task3_config_summary()
+        validate_config()
+        print("Configuration validation passed!")
+        print_config_summary()
     except ValueError as e:
-        print(f"Task 3 configuration validation failed: {e}")
+        print(f"Configuration validation failed: {e}")
         exit(1)

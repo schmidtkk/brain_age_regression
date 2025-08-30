@@ -503,25 +503,52 @@ class Task3FusionModel(nn.Module):
             config = get_task3_config()
         self.config = config
 
-        # Load model hyperparameters
-        model_hyperparams = get_model_hyperparams()
-
-        # Extract parameters
+        # Extract parameters - handle both flat and nested config structures
         self.patch_size = config["patch_size"]
         self.target_spacing = config["target_spacing"]
 
-        # Model hyperparameters
-        unet_params = model_hyperparams["unet_xl"]
-        fusion_params = model_hyperparams["attention_fusion"]
-        regression_params = model_hyperparams["regression_head"]
+        # Check if config has nested model_hyperparams structure or flat structure
+        if "unet_xl" in config or "attention_fusion" in config or "regression_head" in config:
+            # This is the nested structure from get_model_hyperparams()
+            model_hyperparams = get_model_hyperparams()
+            unet_params = model_hyperparams["unet_xl"]
+            fusion_params = model_hyperparams["attention_fusion"]
+            regression_params = model_hyperparams["regression_head"]
+        else:
+            # This is a flat structure (likely from saved experiment config)
+            # Extract parameters directly from config, using saved values instead of defaults
+            unet_params = {
+                "starting_filters": config.get("starting_filters", 64),
+                "max_filters": config.get("max_filters", 1024),
+                "depth": config.get("depth", 5),
+                "conv_kernel_size": config.get("conv_kernel_size", 3),
+                "pool_kernel_size": config.get("pool_kernel_size", 2),
+                "dropout_rate": config.get("dropout_rate", 0.1),
+                "batch_norm": True,
+                "group_norm": False,
+            }
+            fusion_params = {
+                "attention_heads": config.get("attention_heads", 8),
+                "attention_dropout": config.get("attention_dropout", 0.1),
+                "fusion_channels": config.get("fusion_channels", 512),
+                "attention_type": config.get("attention_type", "cross"),
+                "use_gamma": config.get("use_gamma", True),
+                "use_null_token": config.get("use_null_token", True),
+            }
+            regression_params = {
+                "hidden_layers": config.get("regression_hidden_layers", [512, 256, 128]),
+                "dropout_rate": config.get("regression_dropout_rate", 0.3),
+                "activation": "relu",
+                "output_activation": None,
+            }
 
         # ========================================================================
         # ENCODER ARCHITECTURE
         # ========================================================================
 
         # Check if single modality mode
-        self.use_single_modality = config.get("use_single_modality", False)
-        self.single_modality = config.get("single_modality", "T2")
+        self.use_single_modality = config["use_single_modality"]
+        self.single_modality = config["single_modality"]
 
         if self.use_single_modality:
             # Single modality mode - only use specified modality

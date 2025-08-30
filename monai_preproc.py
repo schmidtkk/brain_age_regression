@@ -16,6 +16,27 @@ from monai.transforms import (
 from monai.transforms import MixUpD, CutMixD
 
 
+class RenameKeyD(MapTransform):
+    """Transform to rename dictionary keys."""
+    def __init__(self, keys: Dict[str, str], allow_missing_keys: bool = False):
+        """
+        Args:
+            keys: Dictionary mapping old_key -> new_key
+            allow_missing_keys: If True, don't raise error for missing keys
+        """
+        super().__init__(keys=list(keys.keys()), allow_missing_keys=allow_missing_keys)
+        self.key_mapping = keys
+    
+    def __call__(self, data):
+        d = dict(data)
+        for old_key, new_key in self.key_mapping.items():
+            if old_key in d:
+                d[new_key] = d.pop(old_key)
+            elif not self.allow_missing_keys:
+                raise KeyError(f"Key '{old_key}' not found in data")
+        return d
+
+
 # ---------------------------
 # 0) Utilities: discovery & parsing
 # ---------------------------
@@ -61,21 +82,29 @@ def discover_cases(
     labels_root = Path(root_labels) if root_labels else root
     items = []
 
-    for sub_dir in root.glob("sub_*"):
-        if not sub_dir.is_dir():
-            continue
-
-        for ses_dir in sub_dir.glob(session_glob):
-            record = {"case_id": sub_dir.name, "session": ses_dir.name}
+    # Try FOMO3 format first (FOMO3_sub_* directories with files directly in them)
+    fomo3_dirs = list(root.glob("FOMO3_sub_*"))
+    if fomo3_dirs:
+        for sub_dir in fomo3_dirs:
+            if not sub_dir.is_dir():
+                continue
             
-            # Look for label file in the corresponding session directory in labels_root
-            label_file = labels_root / sub_dir.name / ses_dir.name / label_filename
+            record = {"case_id": sub_dir.name, "session": "main"}
+            
+            # Look for label file directly in the subject directory
+            label_file = sub_dir / label_filename
             age = _read_age_from_label(label_file) if label_file.exists() else None
             
+            # Look for modality files with .npy extension
             for modality in modalities:
-                modality_file = ses_dir / f"{modality}.nii.gz"
-                if modality_file.exists():
-                    record[modality] = str(modality_file)
+                # Try both .npy and .nii.gz extensions
+                modality_file_npy = sub_dir / f"{modality.upper()}.npy"
+                modality_file_nii = sub_dir / f"{modality}.nii.gz"
+                
+                if modality_file_npy.exists():
+                    record[modality] = str(modality_file_npy)
+                elif modality_file_nii.exists():
+                    record[modality] = str(modality_file_nii)
                 elif not allow_missing_modalities:
                     break
             else:
@@ -87,6 +116,34 @@ def discover_cases(
                 else:
                     continue  # Skip records without age when not allowed
                 items.append(record)
+    else:
+        # Fall back to standard BIDS format (sub_*/ses_* structure)
+        for sub_dir in root.glob("sub_*"):
+            if not sub_dir.is_dir():
+                continue
+
+            for ses_dir in sub_dir.glob(session_glob):
+                record = {"case_id": sub_dir.name, "session": ses_dir.name}
+                
+                # Look for label file in the corresponding session directory in labels_root
+                label_file = labels_root / sub_dir.name / ses_dir.name / label_filename
+                age = _read_age_from_label(label_file) if label_file.exists() else None
+                
+                for modality in modalities:
+                    modality_file = ses_dir / f"{modality}.nii.gz"
+                    if modality_file.exists():
+                        record[modality] = str(modality_file)
+                    elif not allow_missing_modalities:
+                        break
+                else:
+                    if age is not None:
+                        record["age"] = age
+                    elif allow_missing_label:
+                        # Add default age for missing labels when allowed
+                        record["age"] = 50.0  # Default age for pipeline testing
+                    else:
+                        continue  # Skip records without age when not allowed
+                    items.append(record)
 
     if not items:
         raise RuntimeError(f"No valid cases found under: {root}")
@@ -129,7 +186,7 @@ def make_val_transforms(
     target_spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0),
     patch_size: Tuple[int, int, int] = (128, 128, 128),
     out_key: str = "image",
-    with_label_key: Optional[str] = "age",
+    with_label_key: Optional[str] = "label",
 ):
     img_keys = list(keys)
     tf = [
@@ -140,12 +197,19 @@ def make_val_transforms(
         NormalizeIntensityd(keys=img_keys, nonzero=True, channel_wise=True),
         ResizeWithPadOrCropd(keys=img_keys, spatial_size=patch_size),
         _concat_modalities(name_out=out_key, keys=img_keys),
-        EnsureTyped(keys=[out_key] + ([with_label_key] if with_label_key else [])),
     ]
+    
+    # Add key renaming transform if label key is provided and different from "age"
+    if with_label_key and with_label_key != "age":
+        tf.append(RenameKeyD(keys={"age": with_label_key}, allow_missing_keys=True))
+    
+    tf.append(EnsureTyped(keys=[out_key] + ([with_label_key if with_label_key else "age"])))
 
     # Add age normalization transform if label key is present
     if with_label_key:
         tf.append(AgeNormalizerd(keys=[with_label_key]))
+    else:
+        tf.append(AgeNormalizerd(keys=["age"]))
 
     return Compose(tf)
 
@@ -162,7 +226,7 @@ def make_train_transforms(
     target_spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0),
     patch_size: Tuple[int, int, int] = (128, 128, 128),
     out_key: str = "image",
-    with_label_key: str = "age",
+    with_label_key: str = "label",
 ):
     img_keys = list(keys)
     tf = [
@@ -191,8 +255,13 @@ def make_train_transforms(
         ResizeWithPadOrCropd(keys=img_keys, spatial_size=patch_size),
 
         _concat_modalities(name_out=out_key, keys=img_keys),
-        EnsureTyped(keys=[out_key, with_label_key]),
     ]
+    
+    # Add key renaming transform if label key is provided and different from "age"
+    if with_label_key and with_label_key != "age":
+        tf.append(RenameKeyD(keys={"age": with_label_key}, allow_missing_keys=True))
+    
+    tf.append(EnsureTyped(keys=[out_key, with_label_key]))
 
     # Add age normalization transform
     tf.append(AgeNormalizerd(keys=[with_label_key]))
@@ -212,7 +281,7 @@ def make_loaders(
     target_spacing: Tuple[float, float, float] = (1.0, 1.0, 1.0),
     patch_size: Tuple[int, int, int] = (128, 128, 128),
     img_keys: Sequence[str] = ("t1", "t2"),
-    label_key: str = "age",
+    label_key: str = "label",
 ):
     train_tf = make_train_transforms(img_keys, target_spacing, patch_size, out_key="image", with_label_key=label_key)
     val_tf   = make_val_transforms  (img_keys, target_spacing, patch_size, out_key="image", with_label_key=label_key)
@@ -241,11 +310,11 @@ class BatchAug:
         self.cutmx = CutMixD(keys=["image"], batch_size=batch_size, alpha=alpha_cut) if use_cutmix else None
 
     def __call__(self, batch: Dict) -> Dict:
-        # Ensure label key "age" exists for label mixing
+        # Ensure label key "label" exists for label mixing
         if self.mixup is not None:
-            batch = self.mixup(batch, label_keys=["age"])
+            batch = self.mixup(batch, label_keys=["label"])
         if self.cutmx is not None:
-            batch = self.cutmx(batch, label_keys=["age"])
+            batch = self.cutmx(batch, label_keys=["label"])
         return batch
 
 
@@ -305,7 +374,7 @@ if __name__ == "__main__":
         # apply batch-level augmentation
         batch = batch_aug(batch)
         x = batch["image"].float()  # [B, 2, D, H, W]
-        y = batch["age"].float()    # [B]
+        y = batch["label"].float()    # [B]
         print(x.shape, y.shape)
         break
 

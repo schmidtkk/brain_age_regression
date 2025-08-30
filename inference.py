@@ -70,8 +70,15 @@ def parse_arguments():
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=4,
+        default=2,
         help="Batch size for inference"
+    )
+
+    parser.add_argument(
+        "--gpu_id",
+        type=int,
+        default=0,
+        help="GPU ID to use for inference"
     )
 
     parser.add_argument(
@@ -259,6 +266,10 @@ def main():
     # Parse arguments
     args = parse_arguments()
 
+    # Set GPU environment if specified
+    if hasattr(args, 'gpu_id') and args.gpu_id is not None:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu_id)
+
     logger.info("Brain Age Regression Inference with TTA and K-fold Ensemble")
     logger.info("=" * 70)
 
@@ -378,9 +389,9 @@ def main():
         if inference_config.get('use_tta') or inference_config.get('use_kfold_ensemble'):
             logger.info("Enhanced inference features used:")
             if inference_config.get('use_tta'):
-                logger.info(f"   TTA: {inference_config.get('tta_variants', 0)} variants")
+                logger.info(f"   TTA: {inference_config['tta_variants']} variants")
             if inference_config.get('use_kfold_ensemble'):
-                logger.info(f"   K-fold ensemble: {inference_config.get('kfold_models', 0)} models")
+                logger.info(f"   K-fold ensemble: {inference_config['kfold_models']} models")
         
         if args.output_path:
             logger.info(f"Results saved to: {args.output_path}")

@@ -228,10 +228,14 @@ class Task3Dataset(Dataset):
 
                     # Check if we have both modalities
                     if t1_file and t2_file:
-                        # Look for label file
-                        label_file = item / "label.txt"
-                        if not label_file.exists():
-                            label_file = session_dir / "label.txt"
+                        # Look for label file in labels_root directory
+                        if hasattr(self, 'labels_root') and self.labels_root:
+                            label_file = self.labels_root / item.name / session_dir.name / "label.txt"
+                        else:
+                            # Fallback to old behavior
+                            label_file = item / "label.txt"
+                            if not label_file.exists():
+                                label_file = session_dir / "label.txt"
 
                         if label_file.exists():
                             sample = {
@@ -335,8 +339,8 @@ class Task3Dataset(Dataset):
         # Check if single modality mode
         from task3_config import get_task3_config
         config = get_task3_config()
-        use_single_modality = config.get("use_single_modality", False)
-        single_modality = config.get("single_modality", "T2")
+        use_single_modality = config["use_single_modality"]
+        single_modality = config["single_modality"]
 
         if use_single_modality:
             # Single modality mode - return only the specified modality
@@ -523,7 +527,7 @@ def create_data_loader(
         config = get_task3_config()
 
     # Check if MONAI preprocessing is enabled
-    if config.get("use_monai_preprocessing", False):
+    if config["use_monai_preprocessing"]:
         # Use MONAI preprocessing (MONAI is now required)
         logger.info("Using MONAI preprocessing pipeline")
 
@@ -542,7 +546,7 @@ def create_data_loader(
             all_items = discover_cases_monai(
                 root_preprocessed=data_root,
                 root_labels=labels_root,
-                allow_missing_modalities=config.get("use_single_modality", False)
+                allow_missing_modalities=config["use_single_modality"]
             )
 
             # Split into train/val if needed
@@ -555,13 +559,20 @@ def create_data_loader(
             else:
                 items = all_items
 
-            # Get MONAI parameters
-            target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
-            patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+            # Get MONAI parameters from unified config with validation
+            from config_validator import ConfigValidator
+            
+            config_validator = ConfigValidator(config, "preprocessing_config")
+            monai_config = config_validator.validate_monai_config()
+            target_spacing = monai_config["target_spacing"]
+            patch_size = monai_config["patch_size"]
+            
+            # Log any configuration warnings
+            config_validator.log_all_warnings()
 
             # Determine modalities based on configuration
-            if config.get("use_single_modality", False):
-                modalities = [config.get("single_modality", "T2").lower()]
+            if config["use_single_modality"]:
+                modalities = [config["single_modality"].lower()]
             else:
                 modalities = ["t1", "t2"]
 
@@ -974,8 +985,8 @@ class MONAITask3Dataset(Dataset):
         self.config = config or get_task3_config()
 
         # Single modality configuration
-        self.use_single_modality = self.config.get("use_single_modality", False)
-        self.single_modality = self.config.get("single_modality", "T2")
+        self.use_single_modality = self.config["use_single_modality"]
+        self.single_modality = self.config["single_modality"]
 
         # Determine which modalities to use
         if self.use_single_modality:
@@ -1172,13 +1183,13 @@ def make_monai_val_transforms(
         config = get_task3_config()
 
     if keys is None:
-        keys = ["t1", "t2"] if not config.get("use_single_modality", False) else [config.get("single_modality", "T2").lower()]
+        keys = ["t1", "t2"] if not config["use_single_modality"] else [config["single_modality"].lower()]
 
     if target_spacing is None:
-        target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+        target_spacing = tuple(config.get("target_spacing", [0.5078, 0.7917, 6.0000]))
 
     if patch_size is None:
-        patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+        patch_size = tuple(config.get("patch_size", [256, 256, 32]))
 
     img_keys = list(keys)
     tf = [
@@ -1205,13 +1216,13 @@ def make_monai_train_transforms(
         config = get_task3_config()
 
     if keys is None:
-        keys = ["t1", "t2"] if not config.get("use_single_modality", False) else [config.get("single_modality", "T2").lower()]
+        keys = ["t1", "t2"] if not config["use_single_modality"] else [config["single_modality"].lower()]
 
     if target_spacing is None:
-        target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
+        target_spacing = tuple(config.get("target_spacing", [0.5078, 0.7917, 6.0000]))
 
     if patch_size is None:
-        patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+        patch_size = tuple(config.get("patch_size", [256, 256, 32]))
 
     img_keys = list(keys)
     tf = [
@@ -1259,13 +1270,14 @@ def create_monai_loaders(
         config = get_task3_config()
 
     # Determine modalities based on configuration
-    if config.get("use_single_modality", False):
-        modalities = [config.get("single_modality", "T2").lower()]
+    if config["use_single_modality"]:
+        modalities = [config["single_modality"].lower()]
     else:
         modalities = ["t1", "t2"]
 
-    target_spacing = tuple(config.get("monai_target_spacing", [0.5078, 0.7917, 6.0000]))
-    patch_size = tuple(config.get("monai_patch_size", [256, 256, 32]))
+    # Get MONAI parameters from unified config
+    target_spacing = tuple(config.get("target_spacing", [0.5078, 0.7917, 6.0000]))
+    patch_size = tuple(config.get("patch_size", [256, 256, 32]))
 
     # Create transforms
     train_transform = make_monai_train_transforms(
@@ -1317,13 +1329,13 @@ def test_preprocessing_toggle():
 
     print("🔧 PREPROCESSING CONFIGURATION TEST")
     print("=" * 50)
-    print(f"Single modality: {config.get('use_single_modality', False)}")
-    if config.get('use_single_modality', False):
-        print(f"Single modality type: {config.get('single_modality', 'T2')}")
-    print(f"MONAI preprocessing: {config.get('use_monai_preprocessing', False)}")
+    print(f"Single modality: {config['use_single_modality']}")
+    if config["use_single_modality"]:
+        print(f"Single modality type: {config['single_modality']}")
+    print(f"MONAI preprocessing: {config['use_monai_preprocessing']}")
     print()
 
-    if config.get("use_monai_preprocessing", False):
+    if config["use_monai_preprocessing"]:
         print("Using MONAI preprocessing pipeline (required)")
         print("Features:")
         print("  • LoadImaged, EnsureChannelFirstd, Orientationd")
@@ -1484,12 +1496,21 @@ def create_monai_data_loader(
     # Discover cases using MONAI format
     # Auto-detect labels directory as sibling to preprocessed data
     data_path = Path(data_root)
-    labels_path = data_path.parent / "labels"
-    if not labels_path.exists():
-        labels_path = None
+    
+    # For MONAI pipeline, data_root should point to parent containing preprocessed/ and labels/
+    # Check if data_root already contains preprocessed/ and labels/ subdirectories
+    if (data_path / "preprocessed").exists() and (data_path / "labels").exists():
+        preprocessed_path = data_path / "preprocessed"
+        labels_path = data_path / "labels"
+    else:
+        # Assume data_root is already the preprocessed directory
+        preprocessed_path = data_path
+        labels_path = data_path.parent / "labels"
+        if not labels_path.exists():
+            labels_path = None
     
     all_cases = discover_cases(
-        root_preprocessed=data_root,
+        root_preprocessed=preprocessed_path,
         modalities=("t1", "t2"),
         allow_missing_label=False,
         root_labels=labels_path
@@ -1497,12 +1518,24 @@ def create_monai_data_loader(
     
     # Filter by subject_filter if provided
     if subject_filter:
+        # Convert Yucca format subject IDs (FOMO3_sub_X) to MONAI format (sub_X)
+        monai_subject_filter = []
+        for subject_id in subject_filter:
+            if subject_id.startswith("FOMO3_sub_"):
+                # Convert FOMO3_sub_X to sub_X
+                monai_id = subject_id.replace("FOMO3_", "")
+                monai_subject_filter.append(monai_id)
+            else:
+                # Keep as is for direct MONAI format
+                monai_subject_filter.append(subject_id)
+        
         filtered_cases = []
         for case in all_cases:
-            if case["case_id"] in subject_filter and "age" in case:
+            if case["case_id"] in monai_subject_filter and "age" in case:
                 filtered_cases.append(case)
         all_cases = filtered_cases
         logger.info(f"Filtered to {len(all_cases)} subjects based on subject_filter (with ages)")
+        logger.info(f"Subject filter conversion: {len(subject_filter)} Yucca IDs -> {len(monai_subject_filter)} MONAI IDs")
     else:
         # Ensure all cases have age even when no filtering
         all_cases = [case for case in all_cases if "age" in case]
@@ -1511,52 +1544,64 @@ def create_monai_data_loader(
     if not all_cases:
         raise ValueError(f"No cases found in {data_root}")
     
-    # Split data
-    train_cases, val_cases = split_train_val(
-        all_cases, 
-        val_ratio=0.2, 
-        seed=config.get("random_seed", 42)
-    )
-    
-    # Select cases based on split
-    if split == "train":
-        cases = train_cases
-    elif split in ["val", "validation"]:
-        cases = val_cases
-    elif split == "test":
-        # For test split, use all cases (no labels needed)
+    # When subject_filter is provided (k-fold training), skip internal train/val split
+    # because the k-fold split already provides train/val assignments
+    if subject_filter:
+        # Use all filtered cases directly for the requested split
         cases = all_cases
+        logger.info(f"Using k-fold split: {len(cases)} subjects for {split} split")
     else:
-        raise ValueError(f"Unknown split: {split}")
+        # Only do internal train/val split when no subject filtering (full dataset training)
+        train_cases, val_cases = split_train_val(
+            all_cases, 
+            val_ratio=0.2, 
+            seed=config["random_seed"]
+        )
+        
+        # Select cases based on split
+        if split == "train":
+            cases = train_cases
+        elif split in ["val", "validation"]:
+            cases = val_cases
+        elif split == "test":
+            # For test split, use all cases (no labels needed)
+            cases = all_cases
+        else:
+            raise ValueError(f"Unknown split: {split}")
+        
+        logger.info(f"Using internal split: {len(cases)} subjects for {split} split")
     
     # Get MONAI configuration
-    monai_config = config.get("monai_config", {})
-    target_spacing = monai_config.get("target_spacing", (1.0, 1.0, 1.0))
-    patch_size = monai_config.get("patch_size", (128, 128, 128))
+    target_spacing = config.get("target_spacing", [0.5078, 0.7917, 6.0000])
+    patch_size = config.get("patch_size", [256, 256, 32])
     
     # Create MONAI data loaders
     if split == "train":
+        # For k-fold, create dummy val set; for regular split, use actual val_cases
+        dummy_val = cases[:1] if subject_filter else val_cases[:1]
         train_loader, _ = make_loaders(
             train_items=cases,
-            val_items=val_cases[:1],  # Dummy val set for MONAI
+            val_items=dummy_val,  # Minimal dummy val set for MONAI
             batch_size=batch_size,
             num_workers=num_workers,
             target_spacing=target_spacing,
             patch_size=patch_size,
             img_keys=("t1", "t2"),
-            label_key="age"
+            label_key="label"
         )
         return train_loader
     else:
+        # For k-fold, create dummy train set; for regular split, use actual train_cases
+        dummy_train = cases[:1] if subject_filter else train_cases[:1]
         _, val_loader = make_loaders(
-            train_items=train_cases[:1],  # Dummy train set for MONAI
+            train_items=dummy_train,  # Minimal dummy train set for MONAI
             val_items=cases,
             batch_size=batch_size,
             num_workers=num_workers,
             target_spacing=target_spacing,
             patch_size=patch_size,
             img_keys=("t1", "t2"),
-            label_key="age"
+            label_key="label"
         )
         return val_loader
 

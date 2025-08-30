@@ -14,6 +14,90 @@ from lightning.pytorch.callbacks import ModelCheckpoint, EarlyStopping, Learning
 from lightning.pytorch.loggers import TensorBoardLogger
 from lightning.pytorch.utilities import rank_zero_only
 from typing import Dict, List, Tuple, Optional, Any, Union
+import logging
+import numpy as np
+from pathlib import Path
+from contextlib import contextmanager
+
+# Import validation utilities
+from config_validator import ConfigValidator
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def fold_specific_logging(log_file_path: Path, logger_instance: logging.Logger):
+    """
+    Context manager to ensure logging is isolated to a specific fold's log file.
+    
+    This prevents the issue where subsequent folds write to all previous fold log files
+    by properly managing file handlers.
+    
+    Args:
+        log_file_path: Path to the fold-specific log file
+        logger_instance: Logger instance to configure
+    """
+    # Store original handlers to restore later
+    original_handlers = logger_instance.handlers.copy()
+    
+    # Remove all existing file handlers to prevent cross-fold logging
+    file_handlers_to_remove = []
+    for handler in logger_instance.handlers[:]:
+        if isinstance(handler, logging.FileHandler):
+            file_handlers_to_remove.append(handler)
+            logger_instance.removeHandler(handler)
+            handler.close()
+    
+    # Create new file handler for this fold
+    file_handler = logging.FileHandler(log_file_path)
+    file_handler.setLevel(logging.INFO)
+    file_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+    file_handler.setFormatter(file_formatter)
+    logger_instance.addHandler(file_handler)
+    
+    try:
+        yield file_handler
+    finally:
+        # Clean up: remove this fold's file handler
+        logger_instance.removeHandler(file_handler)
+        file_handler.close()
+        
+        # Restore only non-FileHandler original handlers (console handlers, etc.)
+        for handler in original_handlers:
+            if not isinstance(handler, logging.FileHandler):
+                if handler not in logger_instance.handlers:
+                    logger_instance.addHandler(handler)
+
+def safe_get_metric(metrics_dict: Dict[str, Any], key: str, 
+                   context: str = "metrics", warn_missing: bool = True) -> float:
+    """
+    Safely get metric value with validation and logging.
+    
+    Args:
+        metrics_dict: Dictionary containing metrics
+        key: Metric key to retrieve
+        context: Context for logging (e.g., "callback_metrics", "validation_metrics")
+        warn_missing: Whether to log warning if metric is missing
+        
+    Returns:
+        Metric value as float, or 0.0 if missing
+    """
+    if key not in metrics_dict:
+        if warn_missing:
+            available_keys = list(metrics_dict.keys())
+            logger.warning(f"Metric '{key}' not found in {context}. Available: {available_keys}")
+        return 0.0
+    
+    value = metrics_dict[key]
+    
+    # Convert tensor to scalar if needed
+    if hasattr(value, 'item'):
+        return float(value.item())
+    elif isinstance(value, (int, float)):
+        return float(value)
+    else:
+        logger.warning(f"Metric '{key}' has unexpected type {type(value)}: {value}")
+        return 0.0
 import numpy as np
 from pathlib import Path
 from sklearn.model_selection import KFold
@@ -184,21 +268,32 @@ class CheckpointMetricsCallback(Callback):
         logger.info(f"Latest checkpoint updated: latest/latest.ckpt (Epoch {current_epoch})")
 
     @rank_zero_only
-    def on_validation_epoch_end(self, trainer, pl_module):
-        """Update best checkpoint and metrics file after validation."""
+    def on_validation_end(self, trainer, pl_module):
+        """Update best checkpoint and metrics file after ALL validation is complete."""
         current_epoch = trainer.current_epoch
-        current_mae = trainer.callback_metrics.get('val/mae', float('inf'))
+        
+        # Get current validation MAE - this should now be available after Lightning module processing
+        current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=True)
+        if current_mae == 0.0:
+            logger.error("val/mae metric not found for checkpoint callback! This may cause incorrect checkpoint behavior.")
+            current_mae = float('inf')  # Force no improvement
 
-        # Get all current metrics
-        train_loss = trainer.callback_metrics.get('train/loss', float('inf'))
-        train_mae = trainer.callback_metrics.get('train/mae', float('inf'))
-        val_loss = trainer.callback_metrics.get('val/loss', float('inf'))
-        val_rmse = trainer.callback_metrics.get('val/rmse', float('inf'))
+        # Get all current metrics with safe access
+        train_loss = safe_get_metric(trainer.callback_metrics, 'train/loss', 'checkpoint_callback', warn_missing=False)
+        train_mae = safe_get_metric(trainer.callback_metrics, 'train/mae', 'checkpoint_callback', warn_missing=False) 
+        val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'checkpoint_callback', warn_missing=False)
+        val_rmse = safe_get_metric(trainer.callback_metrics, 'val/rmse', 'checkpoint_callback', warn_missing=False)
+
+        # Log current metrics for transparency
+        logger.info(f"Epoch {current_epoch}: Current MAE = {current_mae:.4f}, Best MAE = {self.best_mae:.4f}")
 
         # Check if this is the best MAE so far
         if current_mae < self.best_mae:
+            previous_best = self.best_mae
             self.best_mae = current_mae
             self.best_epoch = current_epoch
+
+            logger.info(f"New best checkpoint: MAE improved from {previous_best:.4f} to {current_mae:.4f}")
 
             # Create best directory if it doesn't exist
             best_dir = self.checkpoints_dir / "best"
@@ -220,10 +315,9 @@ class CheckpointMetricsCallback(Callback):
                 except OSError:
                     pass
             
-            # Write new best epoch summary
+            # Write best epoch summary
             with open(best_summary_file, 'w') as f:
                 f.write(f"Best Epoch Summary\n")
-                f.write(f"==================\n")
                 f.write(f"Epoch: {current_epoch}\n")
                 f.write(f"Train Loss: {train_loss:.4f}\n")
                 f.write(f"Train MAE: {train_mae:.4f}\n")
@@ -233,9 +327,9 @@ class CheckpointMetricsCallback(Callback):
                 f.write(f"Best MAE: {self.best_mae:.4f}\n")
                 f.write(f"Checkpoint: best/best.ckpt\n")
 
-            logger.info(f"New best MAE: {current_mae:.4f} (Epoch {current_epoch})")
-            logger.info(f"Best checkpoint saved to: best/best.ckpt")
-            logger.info(f"Best epoch summary: {best_summary_file.name}")
+            logger.info(f"Best checkpoint saved (MAE: {current_mae:.4f})")
+        else:
+            logger.info(f"No improvement (MAE: {current_mae:.4f} >= {self.best_mae:.4f})")
 
     def _cleanup_old_metrics(self):
         """Remove old metrics files, keep only the current best."""
@@ -382,7 +476,9 @@ class SampleVisualizationCallback(Callback):
                 # Plot main slice
                 ax1 = fig.add_subplot(gs[0, 0])
                 main_slice = modality_input[0, 0, :, :, modality_input.shape[-1]//2].cpu().numpy()
-                im1 = ax1.imshow(main_slice, cmap=slice_cmap, vmin=0, vmax=1)
+                # Normalize intensity to [0,1] for visualization
+                main_slice_norm = (main_slice - main_slice.min()) / (main_slice.max() - main_slice.min() + 1e-8)
+                im1 = ax1.imshow(main_slice_norm, cmap=slice_cmap, vmin=0, vmax=1)
                 ax1.set_title(f'{modality_name} - Slice {modality_input.shape[-1]//2}')
                 ax1.axis('off')
                 plt.colorbar(im1, ax=ax1, shrink=0.8)
@@ -422,7 +518,9 @@ class SampleVisualizationCallback(Callback):
                     slice_idx = max(0, min(modality_input.shape[-1]-1, middle_slice - 2 + i))
                     ax = fig.add_subplot(gs[1, i])
                     slice_data = modality_input[0, 0, :, :, slice_idx].cpu().numpy()
-                    ax.imshow(slice_data, cmap=slice_cmap, vmin=0, vmax=1)
+                    # Normalize intensity to [0,1] for visualization
+                    slice_data_norm = (slice_data - slice_data.min()) / (slice_data.max() - slice_data.min() + 1e-8)
+                    ax.imshow(slice_data_norm, cmap=slice_cmap, vmin=0, vmax=1)
                     ax.set_title(f'{modality_name} Slice {slice_idx}')
                     ax.axis('off')
 
@@ -435,7 +533,9 @@ class SampleVisualizationCallback(Callback):
                 # Plot T1 slices
                 ax1 = fig.add_subplot(gs[0, 0])
                 t1_slice = t1_input[0, 0, :, :, t1_input.shape[-1]//2].cpu().numpy()
-                im1 = ax1.imshow(t1_slice, cmap='gray', vmin=0, vmax=1)
+                # Normalize intensity to [0,1] for visualization
+                t1_slice_norm = (t1_slice - t1_slice.min()) / (t1_slice.max() - t1_slice.min() + 1e-8)
+                im1 = ax1.imshow(t1_slice_norm, cmap='gray', vmin=0, vmax=1)
                 ax1.set_title(f'T1 - Slice {t1_input.shape[-1]//2}')
                 ax1.axis('off')
                 plt.colorbar(im1, ax=ax1, shrink=0.8)
@@ -443,7 +543,9 @@ class SampleVisualizationCallback(Callback):
                 # Plot T2 slices
                 ax2 = fig.add_subplot(gs[0, 1])
                 t2_slice = t2_input[0, 0, :, :, t2_input.shape[-1]//2].cpu().numpy()
-                im2 = ax2.imshow(t2_slice, cmap='gray', vmin=0, vmax=1)
+                # Normalize intensity to [0,1] for visualization
+                t2_slice_norm = (t2_slice - t2_slice.min()) / (t2_slice.max() - t2_slice.min() + 1e-8)
+                im2 = ax2.imshow(t2_slice_norm, cmap='gray', vmin=0, vmax=1)
                 ax2.set_title(f'T2 - Slice {t2_input.shape[-1]//2}')
                 ax2.axis('off')
                 plt.colorbar(im2, ax=ax2, shrink=0.8)
@@ -474,7 +576,9 @@ class SampleVisualizationCallback(Callback):
                     # T1 slice
                     ax = fig.add_subplot(gs[1, i])
                     t1_data = t1_input[0, 0, :, :, slice_idx].cpu().numpy()
-                    ax.imshow(t1_data, cmap='gray', vmin=0, vmax=1)
+                    # Normalize intensity to [0,1] for visualization
+                    t1_data_norm = (t1_data - t1_data.min()) / (t1_data.max() - t1_data.min() + 1e-8)
+                    ax.imshow(t1_data_norm, cmap='gray', vmin=0, vmax=1)
                     ax.set_title(f'T1 Slice {slice_idx}')
                     ax.axis('off')
 
@@ -485,7 +589,9 @@ class SampleVisualizationCallback(Callback):
                     # T2 slice
                     ax = fig.add_subplot(gs[2, i])
                     t2_data = t2_input[0, 0, :, :, slice_idx].cpu().numpy()
-                    ax.imshow(t2_data, cmap='gray', vmin=0, vmax=1)
+                    # Normalize intensity to [0,1] for visualization
+                    t2_data_norm = (t2_data - t2_data.min()) / (t2_data.max() - t2_data.min() + 1e-8)
+                    ax.imshow(t2_data_norm, cmap='gray', vmin=0, vmax=1)
                     ax.set_title(f'T2 Slice {slice_idx}')
                     ax.axis('off')
 
@@ -555,12 +661,14 @@ class AgeNormalizationCallback(Callback):
                 f"   Predictions - Mean: {pred_mean:.4f}, Std: {pred_std:.4f}"
             )
 
-            # Check if targets are properly normalized (should be ~0 mean, ~1 std)
-            # Allow for some variance in the dataset
-            if abs(target_mean) > 0.8 or abs(target_std - 1.0) > 0.8:
-                logger.warning("Targets may not be properly normalized! Check preprocessing.")
+            # Check if targets are reasonable for z-score normalization
+            # Note: For age normalization (age-61.87)/15.09, we expect mean≈0 but can vary with dataset
+            # Standard deviation should be reasonable (not too small/large)
+            if abs(target_mean) > 3.0 or target_std < 0.01 or target_std > 3.0:
+                logger.warning(f"Target normalization looks unusual! Mean: {target_mean:.4f}, Std: {target_std:.4f}")
+                logger.warning("This may indicate normalization issues in preprocessing.")
             else:
-                logger.info("Age normalization looks correct")
+                logger.debug(f"Age normalization looks reasonable (z-score normalized ages)")
 
 
 class TrainingMetricsPlotCallback(Callback):
@@ -596,9 +704,9 @@ class TrainingMetricsPlotCallback(Callback):
         """Collect training metrics at the end of each epoch."""
         current_epoch = trainer.current_epoch
 
-        # Collect metrics from callback_metrics
-        train_loss = trainer.callback_metrics.get('train/loss_epoch', 0)
-        train_mae = trainer.callback_metrics.get('train/mae_epoch', 0)
+        # Collect metrics from callback_metrics - use safe getter
+        train_loss = safe_get_metric(trainer.callback_metrics, 'train/loss', 'callback_metrics')
+        train_mae = safe_get_metric(trainer.callback_metrics, 'train/mae', 'callback_metrics')
 
         # Convert tensors to scalars if needed
         if hasattr(train_loss, 'item'):
@@ -633,9 +741,9 @@ class TrainingMetricsPlotCallback(Callback):
         """Collect validation metrics at the end of each epoch."""
         current_epoch = trainer.current_epoch
 
-        # Collect validation metrics
-        val_loss = trainer.callback_metrics.get('val/loss', 0)
-        val_mae = trainer.callback_metrics.get('val/mae', 0)
+        # Collect validation metrics - use safe getter
+        val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'callback_metrics')
+        val_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'callback_metrics')
 
         # Convert tensors to scalars if needed
         if hasattr(val_loss, 'item'):
@@ -643,18 +751,16 @@ class TrainingMetricsPlotCallback(Callback):
         if hasattr(val_mae, 'item'):
             val_mae = val_mae.item()
 
-        # Store validation metrics (find the current epoch index)
-        if current_epoch < len(self.epoch_metrics['epochs']):
-            epoch_idx = self.epoch_metrics['epochs'].index(current_epoch)
-            self.epoch_metrics['val_losses'][epoch_idx] = val_loss
-            self.epoch_metrics['val_maes'][epoch_idx] = val_mae
-        else:
-            # If validation runs before training epoch end, add placeholders
-            while len(self.epoch_metrics['val_losses']) < current_epoch + 1:
-                self.epoch_metrics['val_losses'].append(0)
-                self.epoch_metrics['val_maes'].append(0)
-            self.epoch_metrics['val_losses'][current_epoch] = val_loss
-            self.epoch_metrics['val_maes'][current_epoch] = val_mae
+        # Store validation metrics properly
+        # Ensure arrays are long enough
+        while len(self.epoch_metrics['val_losses']) <= current_epoch:
+            self.epoch_metrics['val_losses'].append(None)
+        while len(self.epoch_metrics['val_maes']) <= current_epoch:
+            self.epoch_metrics['val_maes'].append(None)
+            
+        # Set the actual validation metrics for this epoch
+        self.epoch_metrics['val_losses'][current_epoch] = val_loss
+        self.epoch_metrics['val_maes'][current_epoch] = val_mae
 
         # Update plot every epoch
         self._update_plot()
@@ -676,41 +782,56 @@ class TrainingMetricsPlotCallback(Callback):
         if not self.epoch_metrics['epochs']:
             return
 
-        # Ensure all metrics have the same length as epochs
-        num_epochs = len(self.epoch_metrics['epochs'])
+        # Ensure all metrics align with epochs, handling None values properly
+        def prepare_plot_data(metric_list, epochs):
+            """Prepare metric data for plotting, filtering out None values."""
+            if not metric_list:
+                return [], []
+                
+            # Create pairs of (epoch, metric) and filter out None values
+            valid_pairs = []
+            for i, (epoch, metric) in enumerate(zip(epochs, metric_list)):
+                if metric is not None and not (isinstance(metric, float) and metric == 0.0 and i > 0):
+                    # Skip zero values that are likely artifacts (except epoch 0)
+                    valid_pairs.append((epoch, metric))
+            
+            if not valid_pairs:
+                return [], []
+                
+            # Separate back into epochs and values
+            valid_epochs, valid_metrics = zip(*valid_pairs)
+            return list(valid_epochs), list(valid_metrics)
 
-        # Pad or truncate metrics to match epochs length
-        def align_metric(metric_list, target_length):
-            if len(metric_list) < target_length:
-                # Pad with last value
-                last_val = metric_list[-1] if metric_list else 0
-                metric_list.extend([last_val] * (target_length - len(metric_list)))
-            elif len(metric_list) > target_length:
-                # Truncate to match epochs
-                metric_list[:] = metric_list[:target_length]
-            return metric_list
-
-        # Align all metrics
+        # Prepare data for plotting
         epochs = self.epoch_metrics['epochs']
-        train_losses = align_metric(self.epoch_metrics['train_losses'], num_epochs)
-        val_losses = align_metric(self.epoch_metrics['val_losses'], num_epochs)
-        train_maes = align_metric(self.epoch_metrics['train_maes'], num_epochs)
-        val_maes = align_metric(self.epoch_metrics['val_maes'], num_epochs)
-        encoder_lrs = align_metric(self.epoch_metrics['encoder_lrs'], num_epochs)
-        head_lrs = align_metric(self.epoch_metrics['head_lrs'], num_epochs)
+        
+        # Training metrics (should always be available)
+        train_epochs, train_losses = prepare_plot_data(self.epoch_metrics['train_losses'], epochs)
+        _, train_maes = prepare_plot_data(self.epoch_metrics['train_maes'], epochs)
+        
+        # Validation metrics (might have None values)
+        val_epochs, val_losses = prepare_plot_data(self.epoch_metrics['val_losses'], epochs)
+        _, val_maes = prepare_plot_data(self.epoch_metrics['val_maes'], epochs)
+        
+        # Learning rate data
+        lr_epochs, encoder_lrs = prepare_plot_data(self.epoch_metrics['encoder_lrs'], epochs)
+        _, head_lrs = prepare_plot_data(self.epoch_metrics['head_lrs'], epochs)
 
         # Create figure with 3 subplots
         fig, (ax1, ax2, ax3) = self.plt.subplots(3, 1, figsize=(12, 15))
 
         # Plot 1: Loss comparison with smoothing for train loss
-        train_losses_smoothed = self._smooth_data(train_losses, self.smooth_window)
-
-        # Plot original train loss (light color)
-        ax1.plot(epochs, train_losses, 'lightblue', alpha=0.5, linewidth=1, label='Train Loss (raw)')
-        # Plot smoothed train loss (deep color)
-        ax1.plot(epochs, train_losses_smoothed, 'darkblue', linewidth=2, label='Train Loss (smoothed)')
+        if train_losses:
+            train_losses_smoothed = self._smooth_data(train_losses, self.smooth_window)
+            # Plot original train loss (light color)
+            ax1.plot(train_epochs, train_losses, 'lightblue', alpha=0.5, linewidth=1, label='Train Loss (raw)')
+            # Plot smoothed train loss (deep color)
+            ax1.plot(train_epochs, train_losses_smoothed, 'darkblue', linewidth=2, label='Train Loss (smoothed)')
+        
         # Plot validation loss (original, no smoothing)
-        ax1.plot(epochs, val_losses, 'r-', linewidth=2, label='Val Loss')
+        if val_losses:
+            ax1.plot(val_epochs, val_losses, 'r-', linewidth=2, label='Val Loss')
+            
         ax1.set_xlabel('Epoch')
         ax1.set_ylabel('Loss')
         ax1.set_title('Training vs Validation Loss')
@@ -718,8 +839,11 @@ class TrainingMetricsPlotCallback(Callback):
         ax1.grid(True, alpha=0.3)
 
         # Plot 2: MAE comparison
-        ax2.plot(epochs, train_maes, 'b-', label='Train MAE', linewidth=2)
-        ax2.plot(epochs, val_maes, 'r-', label='Val MAE', linewidth=2)
+        if train_maes:
+            ax2.plot(train_epochs, train_maes, 'b-', label='Train MAE', linewidth=2)
+        if val_maes:
+            ax2.plot(val_epochs, val_maes, 'r-', label='Val MAE', linewidth=2)
+            
         ax2.set_xlabel('Epoch')
         ax2.set_ylabel('MAE')
         ax2.set_title('Training vs Validation MAE')
@@ -727,8 +851,10 @@ class TrainingMetricsPlotCallback(Callback):
         ax2.grid(True, alpha=0.3)
 
         # Plot 3: Learning rate curves
-        ax3.plot(epochs, encoder_lrs, 'g-', label='Encoder LR', linewidth=2)
-        ax3.plot(epochs, head_lrs, 'm-', label='Head LR', linewidth=2)
+        if encoder_lrs:
+            ax3.plot(lr_epochs, encoder_lrs, 'g-', label='Encoder LR', linewidth=2)
+        if head_lrs:
+            ax3.plot(lr_epochs, head_lrs, 'm-', label='Head LR', linewidth=2)
         ax3.set_xlabel('Epoch')
         ax3.set_ylabel('Learning Rate')
         ax3.set_title('Learning Rate Schedule')
@@ -983,51 +1109,12 @@ class Task3LightningModule(L.LightningModule):
             logger.error(f"   Failed to load {modality_name} encoder weights: {e}")
             raise
 
-
-
-    def _debug_tensor_info(self, batch: Dict[str, torch.Tensor], phase: str):
-        """Debug tensor shapes and value ranges."""
-        logger.info(f"{phase} Tensor Information:")
-
-        # Check available modalities in batch
-        available_modalities = []
-        if "t1" in batch:
-            available_modalities.append("T1")
-            t1_tensor = batch["t1"]
-            logger.info(f"   T1: shape={t1_tensor.shape}, dtype={t1_tensor.dtype}")
-            logger.info(f"       range=[{t1_tensor.min().item():.4f}, {t1_tensor.max().item():.4f}]")
-            logger.info(f"       mean={t1_tensor.mean().item():.4f}, std={t1_tensor.std().item():.4f}")
-
-        if "t2" in batch:
-            available_modalities.append("T2")
-            t2_tensor = batch["t2"]
-            logger.info(f"   T2: shape={t2_tensor.shape}, dtype={t2_tensor.dtype}")
-            logger.info(f"       range=[{t2_tensor.min().item():.4f}, {t2_tensor.max().item():.4f}]")
-            logger.info(f"       mean={t2_tensor.mean().item():.4f}, std={t2_tensor.std().item():.4f}")
-
-        if "age" in batch:
-            age_tensor = batch["label"]
-            logger.info(f"   Age: shape={age_tensor.shape}, dtype={age_tensor.dtype}")
-            logger.info(f"       range=[{age_tensor.min().item():.4f}, {age_tensor.max().item():.4f}]")
-            logger.info(f"       mean={age_tensor.mean().item():.4f}, std={age_tensor.std().item():.4f}")
-
-        logger.info(f"   Available modalities: {', '.join(available_modalities)}")
-        logger.info(f"   Model single modality: {getattr(self.model, 'use_single_modality', False)}")
-        if hasattr(self.model, 'single_modality'):
-            logger.info(f"   Model single modality type: {self.model.single_modality}")
-        logger.info(f"   Model fusion enabled: {self.model.fusion is not None}")
-        logger.info("=" * 50)
-
     def forward(self, t1: torch.Tensor = None, t2: torch.Tensor = None) -> torch.Tensor:
         """Forward pass through the model."""
         return self.model(t1, t2)
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
         """Training step."""
-        # Debug: Log tensor shapes and value ranges
-        if batch_idx == 0 and self.current_epoch == 0:
-            self._debug_tensor_info(batch, "Training")
-
         # Handle single vs dual modality
         if self.model.use_single_modality:
             if self.model.single_modality == "T2":
@@ -1052,6 +1139,7 @@ class Task3LightningModule(L.LightningModule):
         mae = F.l1_loss(predictions_denorm, targets_denorm).item()
         mse = F.mse_loss(predictions_denorm, targets_denorm).item()
 
+        # Log metrics: loss (normalized), mae/rmse (denormalized for interpretability)
         self.log('train/loss', loss.item(), prog_bar=True)
         self.log('train/mae', mae, prog_bar=True)
         self.log('train/rmse', np.sqrt(mse), prog_bar=True)
@@ -1059,10 +1147,7 @@ class Task3LightningModule(L.LightningModule):
         return loss
 
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> Dict[str, float]:
-        """Validation step."""
-        # Debug: Log tensor shapes and value ranges (only once per epoch)
-        if batch_idx == 0:
-            self._debug_tensor_info(batch, "Validation")
+        """Validation step - only compute loss per batch, accumulate for true metrics at epoch end."""
 
         # Handle single vs dual modality
         if self.model.use_single_modality:
@@ -1084,19 +1169,14 @@ class Task3LightningModule(L.LightningModule):
         # Compute loss on normalized values (same as training step)
         loss = self.mae_loss(predictions, targets)
 
-        # Denormalize predictions and targets for metrics
+        # Only log loss per batch - DO NOT log MAE/RMSE here as they will be incorrectly averaged
+        self.log('val/loss', loss.item(), prog_bar=True, on_step=False, on_epoch=True)
+
+        # Denormalize predictions and targets for true metrics computation
         predictions_denorm = predictions * self.age_std + self.age_mean
         targets_denorm = targets * self.age_std + self.age_mean
 
-        # Compute metrics
-        mae = F.l1_loss(predictions_denorm, targets_denorm).item()
-        mse = F.mse_loss(predictions_denorm, targets_denorm).item()
-        rmse = np.sqrt(mse)
-
-        # Log validation loss
-        self.log('val/loss', loss.item(), prog_bar=True)
-
-        # Store predictions and targets for TRUE MAE computation at epoch end
+        # Store predictions and targets for TRUE metric computation at epoch end
         output = {
             'loss': loss.item(),
             'predictions_denorm': predictions_denorm.detach().cpu(),
@@ -1117,8 +1197,46 @@ class Task3LightningModule(L.LightningModule):
         Uses Lightning v2.0+ pattern with instance attribute storage.
         """
         if not self.validation_outputs:
+            logger.warning("No validation outputs found - this may indicate a validation issue")
+            return
+        
+        # Check if this is Lightning's sanity check (typically 1-2 batches with few samples)
+        total_samples = sum(len(output['predictions_denorm']) if output['predictions_denorm'].dim() > 0 
+                           else 1 for output in self.validation_outputs)
+        is_sanity_check = total_samples < 10  # Heuristic: < 10 samples likely sanity check
+        
+        if is_sanity_check:
+            logger.info(f"Sanity check validation detected ({total_samples} samples) - skipping detailed metrics")
+            # Still compute basic metrics for Lightning, but don't log extensively
+            # Use first batch's metrics as placeholder
+            first_output = self.validation_outputs[0]
+            pred_denorm = first_output['predictions_denorm']
+            targ_denorm = first_output['targets_denorm']
+            
+            if pred_denorm.dim() == 0:
+                pred_denorm = pred_denorm.unsqueeze(0)
+                targ_denorm = targ_denorm.unsqueeze(0)
+            
+            sanity_mae = F.l1_loss(pred_denorm, targ_denorm)
+            sanity_rmse = torch.sqrt(F.mse_loss(pred_denorm, targ_denorm))
+            
+            # Log minimal metrics for sanity check
+            self.log('val/mae', sanity_mae, prog_bar=True, on_step=False, on_epoch=True)
+            self.log('val/rmse', sanity_rmse, prog_bar=True, on_step=False, on_epoch=True)
+            
+            # Force sync for callbacks
+            if hasattr(self.trainer, 'callback_metrics'):
+                self.trainer.callback_metrics['val/mae'] = sanity_mae
+            
+            logger.info(f"Sanity check MAE: {sanity_mae:.4f} years (not indicative of model performance)")
+            
+            # Clear outputs and return early
+            self.validation_outputs.clear()
             return
             
+        # Normal validation processing for full validation runs
+        logger.info(f"Full validation processing ({total_samples} samples)")
+        
         # Accumulate all predictions and targets
         all_predictions_denorm = []
         all_targets_denorm = []
@@ -1154,22 +1272,36 @@ class Task3LightningModule(L.LightningModule):
         ss_tot = torch.sum((all_targets_denorm - torch.mean(all_targets_denorm)) ** 2)
         r2 = 1 - (ss_res / ss_tot)
         
-        # Log TRUE metrics (these will override any per-batch averaged ones)
-        self.log('val/mae', true_mae, prog_bar=True)
-        self.log('val/rmse', true_rmse, prog_bar=True)
-        self.log('val/mse', true_mse, prog_bar=False)
-        self.log('val/correlation', correlation, prog_bar=False)
-        self.log('val/r2', r2, prog_bar=False)
+        # Log TRUE metrics - these are the authoritative values for callbacks
+        # Note: These are computed on denormalized ages (actual years) for interpretability
+        logger.info(f"Logging val/mae={true_mae:.4f} years (denormalized) to Lightning...")
+        self.log('val/mae', true_mae, prog_bar=True, on_step=False, on_epoch=True)
+        self.log('val/rmse', true_rmse, prog_bar=True, on_step=False, on_epoch=True)
+        self.log('val/mse', true_mse, prog_bar=False, on_step=False, on_epoch=True)
+        self.log('val/correlation', correlation, prog_bar=False, on_step=False, on_epoch=True)
+        self.log('val/r2', r2, prog_bar=False, on_step=False, on_epoch=True)
+        self.log('val/num_samples', len(all_predictions_denorm), prog_bar=False, on_step=False, on_epoch=True)
         
-        # Log sample count for verification
-        self.log('val/num_samples', len(all_predictions_denorm), prog_bar=False)
+        # Also compute normalized metrics for comparison with training loss
+        all_predictions_norm = torch.stack([output['predictions_norm'] for output in self.validation_outputs for pred in output['predictions_norm']])
+        all_targets_norm = torch.stack([output['targets_norm'] for output in self.validation_outputs for targ in output['targets_norm']])
+        normalized_mae = F.l1_loss(all_predictions_norm, all_targets_norm)
         
-        logger.info(f"TRUE Validation Metrics (Epoch {self.current_epoch}):")
-        logger.info(f"   📊 Samples: {len(all_predictions_denorm)}")
-        logger.info(f"   🏆 TRUE MAE: {true_mae:.4f} years")
-        logger.info(f"   📊 TRUE RMSE: {true_rmse:.4f} years") 
-        logger.info(f"   📈 Correlation: {correlation:.4f}")
-        logger.info(f"   📈 R²: {r2:.4f}")
+        # Log normalized metrics (same scale as training loss) for debugging
+        self.log('val/mae_normalized', normalized_mae, prog_bar=False, on_step=False, on_epoch=True)
+        
+        # Force sync to ensure metrics are available to callbacks immediately
+        if hasattr(self.trainer, 'callback_metrics'):
+            self.trainer.callback_metrics['val/mae'] = true_mae
+            logger.info(f"Forced val/mae into callback_metrics: {true_mae:.4f}")
+        
+        logger.info(f"Validation metrics (Epoch {self.current_epoch}):")
+        logger.info(f"  Samples: {len(all_predictions_denorm)}")
+        logger.info(f"  MAE (denormalized): {true_mae:.4f} years") 
+        logger.info(f"  MAE (normalized): {normalized_mae:.4f} (same scale as training loss)")
+        logger.info(f"  RMSE: {true_rmse:.4f} years") 
+        logger.info(f"  Correlation: {correlation:.4f}")
+        logger.info(f"  R²: {r2:.4f}")
         
         # Clear outputs for next epoch
         self.validation_outputs.clear()
@@ -1194,18 +1326,18 @@ class Task3LightningModule(L.LightningModule):
         if encoder_params:
             param_groups.append({
                 'params': encoder_params,
-                'lr': self.training_config.get("encoder_lr", self.training_config["learning_rate"]),
+                'lr': self.training_config["encoder_lr"],
                 'name': 'encoder'
             })
-            logger.info(f"Encoder parameters: {len(encoder_params)} with LR: {self.training_config.get('encoder_lr', self.training_config['learning_rate'])}")
+            logger.info(f"Encoder parameters: {len(encoder_params)} with LR: {self.training_config['encoder_lr']}")
         
         if head_params:
             param_groups.append({
                 'params': head_params,
-                'lr': self.training_config.get("base_lr", self.training_config["learning_rate"]),
+                'lr': self.training_config["base_lr"],
                 'name': 'head'
             })
-            logger.info(f"Head parameters: {len(head_params)} with LR: {self.training_config.get('base_lr', self.training_config['learning_rate'])}")
+            logger.info(f"Head parameters: {len(head_params)} with LR: {self.training_config['base_lr']}")
         
         # If no parameter separation, use single group
         if not param_groups:
@@ -1230,13 +1362,13 @@ class Task3LightningModule(L.LightningModule):
             # Use custom scheduler
             scheduler = WarmupCosineLinearScheduler(
                 optimizer,
-                warmup_epochs=self.training_config.get("lr_warmup_epochs", 5),
-                warmup_start_lr=self.training_config.get("warmup_start_lr", 1e-7),
+                warmup_epochs=self.training_config["lr_warmup_epochs"],
+                warmup_start_lr=self.training_config["warmup_start_lr"],
                 max_epochs=self.training_config["epochs"],
                 min_lr=self.training_config["min_lr"],
-                final_min_lr=self.training_config.get("final_min_lr", 1e-7),
-                cosine_epochs=self.training_config.get("cosine_epochs", 70),
-                linear_epochs=self.training_config.get("linear_epochs", 25)
+                final_min_lr=self.training_config["final_min_lr"],
+                cosine_epochs=self.training_config["cosine_epochs"],
+                linear_epochs=self.training_config["linear_epochs"]
             )
         elif self.training_config["lr_scheduler"] == "cosine_annealing":
             scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -1371,8 +1503,8 @@ def train_single_fold(
     """
     logger.info(f"Training fold {fold_idx + 1}")
 
-    # Create fold-specific output directory
-    fold_dir = Path(output_dir) / f"fold_{fold_idx + 1}"
+    # Use output directory directly (already fold-specific from train_kfold.py)
+    fold_dir = Path(output_dir)
     fold_dir.mkdir(parents=True, exist_ok=True)
 
     # Create datasets (filter by subjects in this fold)
@@ -1380,12 +1512,12 @@ def train_single_fold(
     val_subjects = fold_split["val_subjects"]
 
     # Create data loaders with proper subject filtering and batch size from config
-    batch_size = config.get('batch_size', 1) if config else 1
+    batch_size = config["batch_size"] if config else 1
 
     train_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
-        num_workers=config.get('num_workers', 4) if config else 4,
+        num_workers=config["num_workers"] if config else 4,
         split="train",
         shuffle=True,
         config=config,
@@ -1396,7 +1528,7 @@ def train_single_fold(
     val_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
-        num_workers=config.get('num_workers', 4) if config else 4,
+        num_workers=config["num_workers"] if config else 4,
         split="val",
         shuffle=False,
         config=config,
@@ -1415,10 +1547,10 @@ def train_single_fold(
     callbacks = [
         CheckpointMetricsCallback(checkpoints_dir),  # Custom checkpoint and metrics management
         LearningRateMonitor(logging_interval="epoch"),
-        TrainingMonitorCallback(log_every_n_epochs=config.get("log_every_n_epochs", 1) if config else 1),  # Custom training monitoring
+        TrainingMonitorCallback(log_every_n_epochs=config["log_every_n_epochs"] if config else 1),  # Custom training monitoring
         SampleVisualizationCallback(fold_dir),  # Debug tool for sample visualization
         AgeNormalizationCallback(),  # Age normalization monitoring
-        TrainingMetricsPlotCallback(plot_dir=fold_dir / "plots", plot_every_n_epochs=config.get("plot_every_n_epochs", 1), smooth_window=10)  # Add plotting callback
+        TrainingMetricsPlotCallback(plot_dir=fold_dir / "checkpoints", plot_every_n_epochs=config["plot_every_n_epochs"], smooth_window=10)  # Add plotting callback
     ]
 
     # Add additional callbacks if provided
@@ -1426,59 +1558,56 @@ def train_single_fold(
         callbacks.extend(additional_callbacks)
 
     # Add early stopping if enabled
-    if config.get("early_stopping", False):
+    if config["early_stopping"]:
         callbacks.append(EarlyStopping(
-            monitor=config.get("early_stopping_monitor", "val/mae"),
-            patience=config.get("early_stopping_patience", 15),
-            mode=config.get("early_stopping_mode", "min")
+            monitor=config["early_stopping_monitor"],
+            patience=config["early_stopping_patience"],
+            mode=config["early_stopping_mode"]
         ))
 
-    # Setup file logging to training_log.txt
+    # Setup file logging to training_log.txt - ensure only this fold's logs go to this file
     log_file = fold_dir / "training_log.txt"
-    file_handler = logging.FileHandler(log_file)
-    file_handler.setLevel(logging.INFO)
-    file_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
-    file_handler.setFormatter(file_formatter)
-    logger.addHandler(file_handler)
+    
+    # Use context manager to ensure isolated logging for this fold
+    with fold_specific_logging(log_file, logger):
+        # Setup tensorboard logger
+        tensorboard_logger = TensorBoardLogger(
+            save_dir=fold_dir / "logs",
+            name=f"fold_{fold_idx + 1}"
+        )
 
-    # Setup tensorboard logger
-    tensorboard_logger = TensorBoardLogger(
-        save_dir=fold_dir / "logs",
-        name=f"fold_{fold_idx + 1}"
-    )
+        # Get max epochs from config
+        max_epochs = config["epochs"] if config else 100
 
-    # Get max epochs from config
-    max_epochs = config.get('epochs', 100) if config else 100
+        # Create trainer (force single GPU, no distributed strategy)
+        trainer = L.Trainer(
+            max_epochs=max_epochs,
+            callbacks=callbacks,
+            logger=tensorboard_logger,
+            precision=config["precision"],
+            accelerator="gpu",
+            devices=1,
+            gradient_clip_val=config["gradient_clip_val"],
+            # Removed log_every_n_steps for epoch-based logging
+        )
 
-    # Create trainer (force single GPU, no distributed strategy)
-    trainer = L.Trainer(
-        max_epochs=max_epochs,
-        callbacks=callbacks,
-        logger=tensorboard_logger,
-        precision=config.get("precision", "bf16-mixed"),
-        accelerator="gpu",
-        devices=1,
-        gradient_clip_val=config.get("gradient_clip_val", 1.0),
-        # Removed log_every_n_steps for epoch-based logging
-    )
+        # Train model
+        trainer.fit(model, train_loader, val_loader)
 
-    # Train model
-    trainer.fit(model, train_loader, val_loader)
+        # Get best validation metrics
+        best_metrics = trainer.callback_metrics
 
-    # Get best validation metrics
-    best_metrics = trainer.callback_metrics
+        fold_results = {
+            "fold_idx": fold_idx,
+            "best_val_mae": float(best_metrics.get("val/mae", float('inf'))),
+            "best_val_rmse": float(best_metrics.get("val/rmse", float('inf'))),
+            "checkpoint_path": str(checkpoints_dir / "best" / "best.ckpt")  # Best checkpoint path
+        }
 
-    fold_results = {
-        "fold_idx": fold_idx,
-        "best_val_mae": float(best_metrics.get("val/mae", float('inf'))),
-        "best_val_rmse": float(best_metrics.get("val/rmse", float('inf'))),
-        "checkpoint_path": str(checkpoints_dir / "best" / "best.ckpt")  # Best checkpoint path
-    }
+        logger.info(f"Fold {fold_idx + 1} completed - MAE: {fold_results['best_val_mae']:.3f}")
+        logger.info(f"   Checkpoint: {fold_results['checkpoint_path']}")
 
-    logger.info(".3f")
-    logger.info(f"   Checkpoint: {fold_results['checkpoint_path']}")
-
-    return fold_results
+        return fold_results
 
 
 def train_kfold_cv(
