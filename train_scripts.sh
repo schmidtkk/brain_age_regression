@@ -108,7 +108,7 @@ production_training() {
     
     case $config in
         "yucca_t2")
-            run_training "yucca" "T2" 5 0 "prod"
+            run_training "yucca" "T2" 100 0 "prod"
             ;;
         "yucca_dual")
             run_training "yucca" "dual" 100 0 "prod"

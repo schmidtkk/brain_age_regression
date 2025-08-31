@@ -166,19 +166,22 @@ class WarmupCosineLinearScheduler(torch.optim.lr_scheduler._LRScheduler):
 
 
 class TrainingMonitorCallback(Callback):
-    """Custom callback for detailed training monitoring with required logging format."""
+    """Simple callback for essential training monitoring and logging."""
 
     def __init__(self, log_every_n_epochs: int = 1):
         super().__init__()
         self.log_every_n_epochs = log_every_n_epochs
-        self.epoch_losses = []
         self.best_train_loss = float('inf')
-        self.best_val_mae = float('inf')
 
     @rank_zero_only
     def on_train_epoch_end(self, trainer, pl_module):
-        """Log detailed training metrics at epoch end."""
+        """Log essential training metrics at epoch end."""
         metrics = trainer.callback_metrics
+        current_epoch = trainer.current_epoch
+
+        # Skip logging if not the right epoch
+        if current_epoch % self.log_every_n_epochs != 0:
+            return
 
         # Extract training metrics
         train_loss = metrics.get('train/loss', 0)
@@ -191,40 +194,17 @@ class TrainingMonitorCallback(Callback):
             logger.info(f"New best training loss: {train_loss:.4f}")
 
         logger.info(
-            f"Epoch {trainer.current_epoch} Training Summary:\n"
+            f"Epoch {current_epoch} Training Summary:\n"
             f"   train/loss: {train_loss:.4f}, train/mae: {train_mae:.4f}, train/rmse: {train_rmse:.4f}"
         )
 
-        # Log age normalization info
+        # Log age normalization info if available
         if hasattr(pl_module, 'age_mean') and hasattr(pl_module, 'age_std'):
             logger.info(
                 f"   Age Normalization: μ={pl_module.age_mean:.2f}, σ={pl_module.age_std:.2f}\n"
                 f"   Expected Age Range: [{pl_module.age_mean-3*pl_module.age_std:.1f}, "
                 f"{pl_module.age_mean+3*pl_module.age_std:.1f}] years"
             )
-
-    @rank_zero_only
-    def on_validation_epoch_end(self, trainer, pl_module):
-        """Log detailed validation metrics."""
-        metrics = trainer.callback_metrics
-
-        # Extract validation metrics
-        val_loss = metrics.get('val/loss', 0)
-        val_mae = metrics.get('val/mae', 0)
-        val_rmse = metrics.get('val/rmse', 0)
-
-        # Track best validation MAE
-        if val_mae < self.best_val_mae:
-            self.best_val_mae = val_mae
-            logger.info(f"New best validation MAE: {val_mae:.4f}")
-
-        logger.info(
-            f"Epoch {trainer.current_epoch} Validation Summary:\n"
-            f"   val/loss: {val_loss:.4f}, val/mae: {val_mae:.4f}, val/rmse: {val_rmse:.4f}\n"
-            f"   Age Scale: MAE = {val_mae:.1f} years, RMSE = {val_rmse:.1f} years"
-        )
-
-
 
     @rank_zero_only
     def on_train_start(self, trainer, pl_module):
@@ -243,18 +223,17 @@ class TrainingMonitorCallback(Callback):
 
 
 class CheckpointMetricsCallback(Callback):
-    """Custom callback to manage checkpoints and metrics files without subfolders."""
+    """Enhanced callback that preserves all original functionality with proper timing."""
 
     def __init__(self, checkpoints_dir: Union[str, Path]):
         super().__init__()
         self.checkpoints_dir = Path(checkpoints_dir)
         self.best_mae = float('inf')
         self.best_epoch = -1
-        self.current_checkpoint_path = None
 
     @rank_zero_only
     def on_train_epoch_end(self, trainer, pl_module):
-        """Save latest checkpoint at the end of each epoch (no individual epoch checkpoints)."""
+        """Save latest checkpoint and handle best checkpoint logic after validation is complete."""
         current_epoch = trainer.current_epoch
 
         # Create latest directory if it doesn't exist
@@ -267,117 +246,68 @@ class CheckpointMetricsCallback(Callback):
 
         logger.info(f"Latest checkpoint updated: latest/latest.ckpt (Epoch {current_epoch})")
 
-    @rank_zero_only
-    def on_validation_end(self, trainer, pl_module):
-        """Update best checkpoint and metrics file after ALL validation is complete."""
+        # Handle best checkpoint logic only if we have validation data
+        if trainer.state.stage.name == 'TRAINING' and hasattr(trainer, 'val_dataloaders') and trainer.val_dataloaders:
+            self._handle_best_checkpoint(trainer, pl_module)
+
+    def _handle_best_checkpoint(self, trainer, pl_module):
+        """Handle best checkpoint logic after validation is complete - TIMING SAFE."""
         current_epoch = trainer.current_epoch
         
-        # CRITICAL FIX: Simplified sanity check detection to avoid false positives
+        # Get current validation MAE - metrics are now guaranteed to be available
+        current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=True)
         
-        # Only check if this is a sanity check based on trainer state, not epoch number
-        # Lightning's sanity check happens before real training starts
-        is_sanity_check = trainer.sanity_checking if hasattr(trainer, 'sanity_checking') else False
-        
-        if is_sanity_check:
-            logger.info(f"Skipping checkpoint update during Lightning sanity check")
+        if current_mae == 0.0:
+            logger.warning(f"val/mae metric not available at epoch {current_epoch} - skipping checkpoint update")
             return
-        
-        # Additional check: if validation outputs exist and look like sanity check
-        if hasattr(pl_module, 'validation_outputs') and pl_module.validation_outputs:
-            total_samples = sum(len(output['predictions_denorm']) if output['predictions_denorm'].dim() > 0 
-                               else 1 for output in pl_module.validation_outputs)
-            if total_samples < 10:  # Very small validation set indicates sanity check
-                logger.info(f"Skipping checkpoint update during sanity check ({total_samples} samples)")
-                return
-        
-        # Get current validation MAE - this should now be available after Lightning module processing
-        current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=False)
-        
-        if current_mae == 0.0:
-            # Try to wait briefly for the metric to be available and check multiple sources
-            import time
-            time.sleep(0.1)  # Brief wait
             
-            # Try callback_metrics again
-            current_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'checkpoint_callback', warn_missing=False)
-            
-            # Try logged_metrics as backup
-            if current_mae == 0.0 and hasattr(trainer, 'logged_metrics'):
-                current_mae = safe_get_metric(trainer.logged_metrics, 'val/mae', 'logged_metrics', warn_missing=False)
-                
-            # Try progress_bar_metrics as another backup
-            if current_mae == 0.0 and hasattr(trainer, 'progress_bar_metrics'):
-                current_mae = safe_get_metric(trainer.progress_bar_metrics, 'val/mae', 'progress_bar_metrics', warn_missing=False)
-                
-        if current_mae == 0.0:
-            logger.warning(f"val/mae metric still not available at epoch {current_epoch} - trying val/loss as fallback")
-            # Fallback to validation loss if MAE not available
-            current_mae = safe_get_metric(trainer.callback_metrics, 'val/loss', 'checkpoint_callback', warn_missing=True)
-            if current_mae == 0.0:
-                logger.error("No validation metrics available - skipping checkpoint update")
-                return
-            else:
-                logger.info(f"Using val/loss={current_mae:.4f} as checkpoint metric")
-        else:
-            logger.info(f"Found val/mae={current_mae:.4f} for checkpoint evaluation")
-
-        # Get all current metrics with safe access
-        train_loss = safe_get_metric(trainer.callback_metrics, 'train/loss', 'checkpoint_callback', warn_missing=False)
-        train_mae = safe_get_metric(trainer.callback_metrics, 'train/mae', 'checkpoint_callback', warn_missing=False) 
-        val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'checkpoint_callback', warn_missing=False)
-        val_rmse = safe_get_metric(trainer.callback_metrics, 'val/rmse', 'checkpoint_callback', warn_missing=False)
-
-        # Log current metrics for transparency
         logger.info(f"Epoch {current_epoch}: Current MAE = {current_mae:.4f}, Best MAE = {self.best_mae:.4f}")
 
-        # Check if this is the best MAE so far
+        # Check if this is the best MAE so far (for logging and summary files)
         if current_mae < self.best_mae:
             previous_best = self.best_mae
             self.best_mae = current_mae
             self.best_epoch = current_epoch
 
             logger.info(f"New best checkpoint: MAE improved from {previous_best:.4f} to {current_mae:.4f}")
+            logger.info(f"Best checkpoint saved by Lightning ModelCheckpoint")
 
-            # Create best directory if it doesn't exist
-            best_dir = self.checkpoints_dir / "best"
-            best_dir.mkdir(parents=True, exist_ok=True)
+            # Create epoch summary file - preserve original functionality
+            self._save_epoch_summary(current_epoch, current_mae, trainer)
 
-            # Save current model as best checkpoint
-            best_path = best_dir / "best.ckpt"
-            trainer.save_checkpoint(best_path)
-
-            # Create best epoch summary file (as requested in requirements)
-            best_summary_file = self.checkpoints_dir / f"epoch{current_epoch:03d}_mae={current_mae:.3f}.txt"
-            
-            # Remove any previous best epoch summary files
-            import glob
-            old_summaries = glob.glob(str(self.checkpoints_dir / "epoch*_mae=*.txt"))
-            for old_file in old_summaries:
-                try:
-                    os.remove(old_file)
-                except OSError:
-                    pass
-            
-            # Write best epoch summary
-            with open(best_summary_file, 'w') as f:
-                f.write(f"Best Epoch Summary\n")
-                f.write(f"Epoch: {current_epoch}\n")
-                f.write(f"Train Loss: {train_loss:.4f}\n")
-                f.write(f"Train MAE: {train_mae:.4f}\n")
-                f.write(f"Val Loss: {val_loss:.4f}\n")
-                f.write(f"Val MAE: {current_mae:.4f}\n")
-                f.write(f"Val RMSE: {val_rmse:.4f}\n")
-                f.write(f"Best MAE: {self.best_mae:.4f}\n")
-                f.write(f"Checkpoint: best/best.ckpt\n")
-
-            logger.info(f"Best checkpoint saved (MAE: {current_mae:.4f})")
+            logger.info(f"Best epoch summary created (MAE: {current_mae:.4f})")
         else:
             logger.info(f"No improvement (MAE: {current_mae:.4f} >= {self.best_mae:.4f})")
 
-    def _cleanup_old_metrics(self):
-        """Remove old metrics files, keep only the current best."""
-        # This method is no longer needed as we only keep the best epoch summary
-        pass
+    def _save_epoch_summary(self, epoch: int, mae: float, trainer):
+        """Save epoch summary file for the best checkpoint - identical to original."""
+        # Remove any previous best epoch summary files
+        import glob
+        old_summaries = glob.glob(str(self.checkpoints_dir / "epoch*_mae=*.txt"))
+        for old_file in old_summaries:
+            try:
+                os.remove(old_file)
+            except OSError:
+                pass
+        
+        # Get current metrics - same as original, but now they're available
+        train_loss = safe_get_metric(trainer.callback_metrics, 'train/loss', 'checkpoint_callback', warn_missing=False)
+        train_mae = safe_get_metric(trainer.callback_metrics, 'train/mae', 'checkpoint_callback', warn_missing=False) 
+        val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'checkpoint_callback', warn_missing=False)
+        val_rmse = safe_get_metric(trainer.callback_metrics, 'val/rmse', 'checkpoint_callback', warn_missing=False)
+
+        # Write best epoch summary - identical format to original
+        best_summary_file = self.checkpoints_dir / f"epoch{epoch:03d}_mae={mae:.3f}.txt"
+        with open(best_summary_file, 'w') as f:
+            f.write(f"Best Epoch Summary\n")
+            f.write(f"Epoch: {epoch}\n")
+            f.write(f"Train Loss: {train_loss:.4f}\n")
+            f.write(f"Train MAE: {train_mae:.4f}\n")
+            f.write(f"Val Loss: {val_loss:.4f}\n")
+            f.write(f"Val MAE: {mae:.4f}\n")
+            f.write(f"Val RMSE: {val_rmse:.4f}\n")
+            f.write(f"Best MAE: {self.best_mae:.4f}\n")
+            f.write(f"Checkpoint: best/best.ckpt\n")
 
 
 class SampleVisualizationCallback(Callback):
@@ -676,43 +606,6 @@ class SampleVisualizationCallback(Callback):
             self.sample_logged = True
 
 
-class AgeNormalizationCallback(Callback):
-    """Callback to monitor age normalization effectiveness."""
-
-    @rank_zero_only
-    def on_validation_batch_end(self, trainer, pl_module, outputs, batch, batch_idx, dataloader_idx=0):
-        """Monitor age normalization on validation batches."""
-        if batch_idx == 0:  # Only check first batch per epoch
-            t1_input = batch["t1"]
-            t2_input = batch["t2"]
-            targets = batch["label"].squeeze()
-
-            # Get predictions
-            with torch.no_grad():
-                predictions = pl_module.forward(t1_input, t2_input).squeeze()
-
-            # Check if targets are normalized (should be ~0 mean, ~1 std if properly normalized)
-            target_mean = targets.mean().item()
-            target_std = targets.std().item()
-            pred_mean = predictions.mean().item()
-            pred_std = predictions.std().item()
-
-            logger.info(
-                f"Age Normalization Check (Batch {batch_idx}):\n"
-                f"   Targets - Mean: {target_mean:.4f}, Std: {target_std:.4f}\n"
-                f"   Predictions - Mean: {pred_mean:.4f}, Std: {pred_std:.4f}"
-            )
-
-            # Check if targets are reasonable for z-score normalization
-            # Note: For age normalization (age-61.87)/15.09, we expect mean≈0 but can vary with dataset
-            # Standard deviation should be reasonable (not too small/large)
-            if abs(target_mean) > 3.0 or target_std < 0.01 or target_std > 3.0:
-                logger.warning(f"Target normalization looks unusual! Mean: {target_mean:.4f}, Std: {target_std:.4f}")
-                logger.warning("This may indicate normalization issues in preprocessing.")
-            else:
-                logger.debug(f"Age normalization looks reasonable (z-score normalized ages)")
-
-
 class TrainingMetricsPlotCallback(Callback):
     """Callback for generating training metrics plots with single filename overwriting."""
     
@@ -779,35 +672,37 @@ class TrainingMetricsPlotCallback(Callback):
         self.epoch_metrics['head_lrs'].append(head_lr)
 
         # Update plot after training epoch ends (when both train and val metrics are available)
+        # TIMING FIX: Also collect validation metrics here when they're guaranteed to be available
+        if trainer.state.stage.name == 'TRAINING' and hasattr(trainer, 'val_dataloaders') and trainer.val_dataloaders:
+            # Collect validation metrics - now timing-safe after Lightning processing
+            val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'callback_metrics', warn_missing=True)
+            val_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'callback_metrics', warn_missing=True)
+
+            # Convert tensors to scalars if needed
+            if hasattr(val_loss, 'item'):
+                val_loss = val_loss.item()
+            if hasattr(val_mae, 'item'):
+                val_mae = val_mae.item()
+
+            # Store validation metrics properly
+            # Ensure arrays are long enough
+            while len(self.epoch_metrics['val_losses']) <= current_epoch:
+                self.epoch_metrics['val_losses'].append(None)
+            while len(self.epoch_metrics['val_maes']) <= current_epoch:
+                self.epoch_metrics['val_maes'].append(None)
+                
+            # Set the actual validation metrics for this epoch
+            self.epoch_metrics['val_losses'][current_epoch] = val_loss
+            self.epoch_metrics['val_maes'][current_epoch] = val_mae
+
         self._update_plot()
 
     @rank_zero_only
     def on_validation_epoch_end(self, trainer, pl_module):
-        """Collect validation metrics at the end of each epoch."""
-        current_epoch = trainer.current_epoch
-
-        # Collect validation metrics - use safe getter
-        val_loss = safe_get_metric(trainer.callback_metrics, 'val/loss', 'callback_metrics')
-        val_mae = safe_get_metric(trainer.callback_metrics, 'val/mae', 'callback_metrics')
-
-        # Convert tensors to scalars if needed
-        if hasattr(val_loss, 'item'):
-            val_loss = val_loss.item()
-        if hasattr(val_mae, 'item'):
-            val_mae = val_mae.item()
-
-        # Store validation metrics properly
-        # Ensure arrays are long enough
-        while len(self.epoch_metrics['val_losses']) <= current_epoch:
-            self.epoch_metrics['val_losses'].append(None)
-        while len(self.epoch_metrics['val_maes']) <= current_epoch:
-            self.epoch_metrics['val_maes'].append(None)
-            
-        # Set the actual validation metrics for this epoch
-        self.epoch_metrics['val_losses'][current_epoch] = val_loss
-        self.epoch_metrics['val_maes'][current_epoch] = val_mae
-
-        # Don't update plot here - wait for training epoch to end
+        """Validation epoch end - metrics collection moved to on_train_epoch_end for proper timing."""
+        # TIMING FIX: All validation metric collection moved to on_train_epoch_end
+        # This ensures metrics are collected AFTER Lightning module processing is complete
+        pass
 
     def _smooth_data(self, data: List[float], window_size: int) -> List[float]:
         """Apply moving average smoothing to data."""
@@ -1312,6 +1207,13 @@ class Task3LightningModule(L.LightningModule):
         # Note: These are computed on denormalized ages (actual years) for interpretability
         logger.info(f"Logging val/mae={true_mae:.4f} years (denormalized) to Lightning...")
         
+        # CRITICAL: Force immediate sync to ensure metrics are available to callbacks BEFORE logging
+        # This must happen BEFORE self.log() calls to ensure callbacks have access
+        if hasattr(self.trainer, 'callback_metrics'):
+            self.trainer.callback_metrics['val/mae'] = true_mae.detach().cpu() if hasattr(true_mae, 'detach') else true_mae
+            self.trainer.callback_metrics['val/rmse'] = true_rmse.detach().cpu() if hasattr(true_rmse, 'detach') else true_rmse
+            logger.info(f"Pre-injected val/mae={true_mae:.4f} into callback_metrics for immediate callback access")
+        
         # CRITICAL: Use sync_dist=False to avoid distributed issues and immediate availability
         # Also use logger=False to prevent double logging but ensure callback availability
         self.log('val/mae', true_mae, prog_bar=True, on_step=False, on_epoch=True, sync_dist=False, logger=True)
@@ -1328,18 +1230,6 @@ class Task3LightningModule(L.LightningModule):
         
         # Log normalized metrics (same scale as training loss) for debugging
         self.log('val/mae_normalized', normalized_mae, prog_bar=False, on_step=False, on_epoch=True, sync_dist=False, logger=True)
-        
-        # CRITICAL: Force immediate sync to ensure metrics are available to callbacks
-        # This must happen BEFORE callbacks are triggered
-        if hasattr(self.trainer, 'callback_metrics'):
-            self.trainer.callback_metrics['val/mae'] = true_mae.detach().cpu() if hasattr(true_mae, 'detach') else true_mae
-            self.trainer.callback_metrics['val/rmse'] = true_rmse.detach().cpu() if hasattr(true_rmse, 'detach') else true_rmse
-            logger.info(f"Forced val/mae={true_mae:.4f} into callback_metrics")
-            
-        # Also force into logged_metrics for immediate availability
-        if hasattr(self.trainer, 'logged_metrics'):
-            self.trainer.logged_metrics['val/mae'] = true_mae.detach().cpu() if hasattr(true_mae, 'detach') else true_mae
-            self.trainer.logged_metrics['val/rmse'] = true_rmse.detach().cpu() if hasattr(true_rmse, 'detach') else true_rmse
         
         logger.info(f"Validation metrics (Epoch {self.current_epoch}):")
         logger.info(f"  Samples: {len(all_predictions_denorm)}")
@@ -1573,7 +1463,7 @@ def train_single_fold(
     train_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
-        num_workers=config["num_workers"] if config else 4,
+        num_workers=config.get("num_workers", 4),
         split="train",
         shuffle=True,
         config=config,
@@ -1584,7 +1474,7 @@ def train_single_fold(
     val_loader = create_data_loader_with_pipeline(
         data_root=data_root,
         batch_size=batch_size,
-        num_workers=config["num_workers"] if config else 4,
+        num_workers=config.get("num_workers", 4),
         split="val",
         shuffle=False,
         config=config,
@@ -1595,16 +1485,26 @@ def train_single_fold(
     # Create model
     model = Task3LightningModule(config, use_pretrained=use_pretrained)
 
-    # Setup callbacks with organized directories
-    # IMPORTANT: Order matters! CheckpointMetricsCallback should come AFTER other callbacks
-    # so that validation metrics are fully logged before checkpoint decisions are made
+    # Setup callbacks with organized directories  
+    # HYBRID SOLUTION: Lightning's ModelCheckpoint for timing-safe best checkpoints + our callback for all original functionality
+    
+    # Lightning's ModelCheckpoint handles best checkpoint timing correctly
+    best_checkpoint = ModelCheckpoint(
+        dirpath=models_dir / "best",
+        filename="best",
+        monitor="val/mae",
+        mode="min",
+        save_top_k=1,
+        verbose=True
+    )
+    
     callbacks = [
-        LearningRateMonitor(logging_interval="epoch"),
-        TrainingMonitorCallback(log_every_n_epochs=config["log_every_n_epochs"] if config else 1),  # Custom training monitoring
-        SampleVisualizationCallback(visualizations_dir),  # Sample visualizations in visualizations/
-        AgeNormalizationCallback(),  # Age normalization monitoring
-        TrainingMetricsPlotCallback(plot_dir=metrics_dir, plot_every_n_epochs=config["plot_every_n_epochs"], smooth_window=10),  # Training plots in metrics/
-        CheckpointMetricsCallback(models_dir),  # Model checkpoints in models/ - LAST so metrics are available
+        LearningRateMonitor(logging_interval="epoch"),  # Built-in LR monitoring
+        TrainingMonitorCallback(log_every_n_epochs=config["log_every_n_epochs"] if config else 1),  # Basic training logging
+        SampleVisualizationCallback(visualizations_dir),  # Sample visualizations (runs once)
+        TrainingMetricsPlotCallback(plot_dir=metrics_dir, plot_every_n_epochs=config["plot_every_n_epochs"], smooth_window=10),  # Training plots
+        best_checkpoint,  # Lightning's built-in best checkpoint - handles timing perfectly!
+        CheckpointMetricsCallback(models_dir),  # Our callback for latest checkpoints, logging, and epoch summaries - all original functionality preserved
     ]
 
     # Add additional callbacks if provided
@@ -1643,7 +1543,7 @@ def train_single_fold(
             accelerator="gpu",
             devices=1,
             gradient_clip_val=config["gradient_clip_val"],
-            enable_checkpointing=False,  # Disable Lightning's automatic checkpointing - we use custom CheckpointMetricsCallback
+            enable_checkpointing=True,  # Enable Lightning's checkpointing - we use ModelCheckpoint callback
             # Removed log_every_n_steps for epoch-based logging
         )
 

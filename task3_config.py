@@ -89,7 +89,9 @@ CONFIG: Dict[str, Any] = {
     "epochs": 10,  # Increased for real testing
     "batch_size": 1,
     "num_workers": 8,  # Increased for better data loading performance
-    "pin_memory": True,
+    "pin_memory": True,  # Enable pinned memory for faster GPU transfer
+    "persistent_workers": True,  # Keep workers alive between epochs (reduces overhead)
+    "prefetch_factor": 4,  # Number of batches to prefetch per worker (default: 2, higher = more memory but faster)
     
     # Learning Rates
     "learning_rate": 1e-4,    # Main learning rate

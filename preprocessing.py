@@ -270,35 +270,13 @@ class Task3Dataset(Dataset):
         """Get a sample using Yucca augmentation pipeline (EXACT same as dataset_fusion.py)."""
         sample = self.samples[idx]
 
-        # For NIfTI files, use the EXACT same approach as original fomo3_fusion.py
+        # For NIfTI files, apply EXACT Yucca 2-stage pipeline (NIfTI → NPY → input) in memory
         if sample["format"] == "nii.gz":
-            # Load nibabel images directly
-            t1_img = nib.load(sample["t1_path"])
-            t2_img = nib.load(sample["t2_path"])
-
-            # Use EXACT same preprocessing as original fomo3_fusion.py
-            from yucca.functional.preprocessing import preprocess_case_for_training_without_label
-
-            # Get main config with corrected target_size parameter
-            main_config = get_task3_config()
-            
-            preprocessed_images, _ = preprocess_case_for_training_without_label(
-                images=[t1_img, t2_img],  # ✅ JOINT preprocessing for spatial consistency
-                normalization_operation=["volume_wise_znorm", "volume_wise_znorm"],
-                allow_missing_modalities=False,  # CRITICAL: Match original exactly!
-                crop_to_nonzero=main_config["crop_to_nonzero"],
-                target_spacing=main_config.get("target_spacing", None),
-                target_size=main_config.get("target_size", None)  # CRITICAL: Match original exactly!
+            # STAGE 1: Apply Yucca Stage 1 preprocessing (equivalent to NPY generation)
+            t1_data, t2_data = self._apply_yucca_stage1_preprocessing(
+                sample["t1_path"], 
+                sample["t2_path"]
             )
-
-            # Extract individual modalities
-            if isinstance(preprocessed_images, list):
-                t1_data = preprocessed_images[0]
-                t2_data = preprocessed_images[1]
-            else:
-                # If returned as array, extract first two modalities
-                t1_data = preprocessed_images[0]
-                t2_data = preprocessed_images[1]
 
         else:
             # For NPY files: Load directly (already preprocessed via Yucca Stage 1)
@@ -480,6 +458,65 @@ class Task3Dataset(Dataset):
         resized = zoom(volume, zoom_factors, order=1)  # Linear interpolation
         
         return resized.astype(volume.dtype)
+
+    def _apply_yucca_stage1_preprocessing(self, t1_path: str, t2_path: str) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Apply EXACT Yucca Stage 1 preprocessing to NIfTI files (equivalent to NPY generation).
+        
+        This method replicates the exact same preprocessing pipeline that generates NPY files
+        from NIfTI files, but does it in memory without writing to disk.
+        
+        Stage 1 includes:
+        - Loading NIfTI files
+        - Spatial preprocessing (resampling, cropping)
+        - Intensity normalization (volume-wise z-norm)
+        - Saving to NPY format (simulated in memory)
+        
+        Returns:
+            Tuple of (t1_data, t2_data) as numpy arrays, equivalent to loading NPY files
+        """
+        import nibabel as nib
+        import numpy as np
+        from yucca.functional.preprocessing import preprocess_case_for_training_without_label
+        
+        # Load nibabel images directly (same as original pipeline)
+        t1_img = nib.load(t1_path)
+        t2_img = nib.load(t2_path)
+        
+        # Get main config with EXACT same parameters as NPY generation
+        main_config = get_task3_config()
+        
+        # Apply EXACT same Yucca Stage 1 preprocessing as NPY generation pipeline
+        preprocessed_images, _ = preprocess_case_for_training_without_label(
+            images=[t1_img, t2_img],  # ✅ JOINT preprocessing for spatial consistency
+            normalization_operation=["volume_wise_znorm", "volume_wise_znorm"],
+            allow_missing_modalities=False,  # CRITICAL: Match NPY generation exactly!
+            crop_to_nonzero=main_config["crop_to_nonzero"],
+            target_spacing=main_config.get("target_spacing", None),
+            target_size=main_config.get("target_size", None)  # CRITICAL: Match NPY generation exactly!
+        )
+        
+        # Extract individual modalities (same as NPY loading)
+        if isinstance(preprocessed_images, list):
+            t1_data = preprocessed_images[0]
+            t2_data = preprocessed_images[1]
+        else:
+            # If returned as array, extract first two modalities
+            t1_data = preprocessed_images[0]
+            t2_data = preprocessed_images[1]
+        
+        # Ensure data are numpy arrays (simulate NPY file loading)
+        if hasattr(t1_data, 'get_fdata'):  # It's still a nibabel image
+            t1_data = t1_data.get_fdata().astype(np.float32)
+        else:
+            t1_data = np.array(t1_data, dtype=np.float32)
+            
+        if hasattr(t2_data, 'get_fdata'):  # It's still a nibabel image
+            t2_data = t2_data.get_fdata().astype(np.float32)
+        else:
+            t2_data = np.array(t2_data, dtype=np.float32)
+        
+        return t1_data, t2_data
 
     def _apply_stage2_basic_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
         """
@@ -704,137 +741,89 @@ class Task3Dataset(Dataset):
 
     def _apply_stage2_research_preset(self, data_dict: Dict, metadata: Dict) -> Dict:
         """
-        Apply Stage 2 'research' preset: exact replication of best-performing papers.
-        
-        Implements augmentation strategies from:
-        - "Brain Age Prediction of Children Using Routine Brain MR Images via Deep Learning" (2020)
-        - "Accurate brain age prediction with lightweight deep neural networks" (2021)
-        
-        This preset uses the exact parameters reported in state-of-the-art papers.
+        Stage 2 'research' preset for brain age (T2/T1): LR mirror + small rigid affine + mild intensity jitter.
         """
         from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
         from yucca.modules.data.augmentation.transforms import Spatial as SpatialTransform
-        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField
+        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField, Mirror
         from task3_config import get_task3_config
-        
+        import random
+
         config = get_task3_config()
-        patch_size = config["patch_size"]  # [256, 256, 32]
-        
-        # Step 1: Separate label from spatial transforms (regression task)
-        original_label = data_dict["label"]
-        data_dict["label"] = None  # Remove label from spatial processing
-        
-        # Step 2: Apply crop/pad to ensure consistent size (CRITICAL for DataLoader)
-        croppad = CropPad(patch_size=patch_size)
-        data_dict = croppad(data_dict, metadata)
-        
-        # Step 3: Apply EXACT research-replicated augmentation
-        # 3.1 Spatial transforms (replicating literature parameters)
-        spatial_transform = SpatialTransform(
+        patch_size = config["patch_size"]  # e.g. [256, 256, 32]
+
+        # 1) keep label out of spatial transforms
+        original_label = data_dict.get("label", None)
+        data_dict["label"] = None
+
+        # 2) crop/pad to consistent size
+        data_dict = CropPad(patch_size=patch_size)(data_dict, metadata)
+
+        # 3a) LR mirror (axis 0 == x) — p=0.5 per sample; skip labels (regression)
+        data_dict = Mirror(
+            data_key="image",
+            label_key="label",
+            p_per_sample=1.0,
+            axes=(0,), # only left–right
+            p_mirror_per_axis=0.5,
+            skip_label=True,
+        )(data_dict)
+
+        # 3b) small rigid affine (no elastic)
+        data_dict = SpatialTransform(
             patch_size=patch_size,
-            data_key='image',
-            label_key='label',
+            data_key="image",
+            label_key="label",
             crop=False,
-            cval='min',
+            cval="min",
             order=3,
             clip_to_input_range=True,
             random_crop=False,
-            # Elastic deformation (moderate, as per literature)
-            p_deform_per_sample=0.3,   # 30% probability
-            deform_sigma=(10, 15),     # Literature range
-            deform_alpha=(200, 400),   # Literature range  
-            # Rotation (exact literature parameters: -15° to +15°)
-            p_rot_per_sample=0.7,      # High probability for good augmentation
-            p_rot_per_axis=0.8,        # High per-axis probability
-            x_rot_in_degrees=(-15.0, 15.0),  # Exact literature range
-            y_rot_in_degrees=(-15.0, 15.0),  # Exact literature range
-            z_rot_in_degrees=(-10.0, 10.0),  # Conservative for thick slices
-            # Scaling (exact literature parameters: 0.85-1.15)
-            p_scale_per_sample=0.6,    # High probability
-            scale_factor=(0.85, 1.15), # EXACT literature range
-            skip_label=True
-        )
-        data_dict = spatial_transform(data_dict)
-        
-        # 3.2 Intensity transforms (literature-exact parameters)
-        import random
-        
-        # Gamma correction (EXACT literature range: 0.85-1.15)
-        if random.random() < 0.7:  # High probability for good augmentation
-            gamma_transform = Gamma(
-                data_key='image',
-                gamma_range=(0.85, 1.15),  # EXACT literature parameters
+
+            p_deform_per_sample=0.0,
+            deform_sigma=None,
+            deform_alpha=None,
+
+            p_rot_per_sample=0.5,
+            p_rot_per_axis=1.0,
+            x_rot_in_degrees=(-5.0, 5.0),
+            y_rot_in_degrees=(-5.0, 5.0),
+            z_rot_in_degrees=(-3.0, 3.0),
+
+            p_scale_per_sample=0.2,
+            scale_factor=(0.98, 1.02),
+
+            skip_label=True,
+        )(data_dict)
+
+        # 4) intensity jitter (mild, regression-safe)
+        if random.random() < 0.5:
+            data_dict = Gamma(
+                data_key="image",
+                gamma_range=(0.9, 1.1),
                 p_invert_image=0.0,
                 per_channel=True,
                 clip_to_input_range=True
-            )
-            data_dict = gamma_transform(data_dict)
-        
-        # Translation effect (simulated through spatial jitter)
-        # Note: Translation (-0.1 to 0.1) is handled by spatial transform random_crop=False
-        
-        # Additive noise (conservative for brain age regression)
-        if random.random() < 0.4:  # Moderate probability
-            noise_transform = AdditiveNoise(
-                data_key='image',
-                mean=(0.0, 0.0),           # Zero mean
-                sigma=(0.02, 0.06),        # Conservative range
+            )(data_dict)
+
+        if random.random() < 0.3:
+            data_dict = AdditiveNoise(
+                data_key="image",
+                mean=(0.0, 0.0),
+                sigma=(0.01, 0.03),   # assumes inputs are z-normed/scaled to [0,1]
                 clip_to_input_range=True
-            )
-            data_dict = noise_transform(data_dict)
-        
-        # Bias field (MRI-specific augmentation)
-        if random.random() < 0.3:  # Conservative probability
-            bias_transform = BiasField(
-                data_key='image',
+            )(data_dict)
+
+        if random.random() < 0.3:
+            data_dict = BiasField(
+                data_key="image",
                 clip_to_input_range=True
-            )
-            data_dict = bias_transform(data_dict)
-        
-        # Step 4: Restore label (unchanged by transforms)
+            )(data_dict)
+
+        # 5) restore label
         data_dict["label"] = original_label
-        
         return data_dict
 
-    # NOTE: Custom normalization and cropping methods removed.
-    # We now use Yucca's implementations exclusively for consistency with original fomo3_fusion.py
-
-        if np.array_equal(current_size, target_size):
-            return volume
-
-        # For each axis, crop or pad symmetrically
-        pad_width = []
-        crop_slices = []
-
-        for i in range(3):
-            cur = current_size[i]
-            tgt = target_size[i]
-            if cur == tgt:
-                pad_width.append((0, 0))
-                crop_slices.append(slice(None))
-            elif cur > tgt:
-                # Crop centrally
-                crop_before = (cur - tgt) // 2
-                crop_after = crop_before + tgt
-                pad_width.append((0, 0))
-                crop_slices.append(slice(crop_before, crop_after))
-            else:
-                # Need to pad symmetrically
-                pad_total = tgt - cur
-                pad_before = pad_total // 2
-                pad_after = pad_total - pad_before
-                pad_width.append((pad_before, pad_after))
-                crop_slices.append(slice(None))
-
-        # Apply cropping first
-        if any(c.start is not None or c.stop is not None for c in crop_slices):
-            volume = volume[tuple(crop_slices)]
-
-        # Apply padding if needed
-        if any(p != (0, 0) for p in pad_width):
-            volume = np.pad(volume, pad_width, mode='constant', constant_values=0)
-
-        return volume
 
 
 def create_data_loader(
@@ -955,7 +944,9 @@ def create_data_loader(
         batch_size=batch_size,
         shuffle=shuffle,
         num_workers=num_workers,
-        pin_memory=True,
+        pin_memory=config.get("pin_memory", True),
+        persistent_workers=config.get("persistent_workers", True) if num_workers > 0 else False,
+        prefetch_factor=config.get("prefetch_factor", 4) if num_workers > 0 else None,
         drop_last=drop_last,
     )
 
@@ -1127,6 +1118,121 @@ def preprocess_for_inference_t2_only(
     """
     return preprocess_for_inference_unified(t1_path, t2_path, single_modality='T2')
 
+
+def preprocess_pair_for_inference_full_yucca_pipeline(
+    t1_path: Union[str, Path],
+    t2_path: Union[str, Path],
+    split: str = "val",
+    stage2_preset: str = "none"
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Apply FULL Yucca 2-stage pipeline for inference (NIfTI → NPY → input) without writing NPY files.
+    
+    This function exactly replicates the training pipeline but for inference:
+    - Stage 1: Yucca preprocessing (spatial + intensity normalization)
+    - Stage 2: Yucca augmentation (crop/pad + optional augmentation)
+    
+    Args:
+        t1_path: Path to T1 NIfTI file
+        t2_path: Path to T2 NIfTI file  
+        split: Data split ("val", "test") - determines augmentation behavior
+        stage2_preset: Stage 2 preset ("none", "basic", "advanced", "research")
+        
+    Returns:
+        Tuple of (t1_tensor, t2_tensor) as PyTorch tensors ready for model input
+        
+    Note:
+        This gives EXACT same results as loading NPY files through the training pipeline.
+    """
+    # Stage 1: Apply Yucca Stage 1 preprocessing (equivalent to NPY generation)
+    t1_data, t2_data = preprocess_pair_for_inference(t1_path, t2_path)
+    
+    # Stage 2: Apply Yucca Stage 2 augmentation pipeline (same as training)
+    # Create data dict compatible with Yucca augmentation
+    data_dict = {
+        "file_path": str(t1_path),  # Use first modality path
+        "image": np.stack([t1_data, t2_data], axis=0),  # Stack modalities [2, D, H, W]
+        "label": np.array([0.0], dtype=np.float32),  # Dummy label for inference
+    }
+    
+    # Apply Stage 2 transformations
+    metadata = {"foreground_locations": []}
+    
+    # Get config for patch size and other parameters
+    from task3_config import get_task3_config
+    config = get_task3_config()
+    
+    # Import required Yucca transforms
+    from yucca.modules.data.augmentation.transforms.cropping_and_padding import CropPad
+    
+    # Always apply crop/pad to target size (essential for model input)
+    patch_size = config["patch_size"]  # [256, 256, 32]
+    original_label = data_dict["label"]
+    data_dict["label"] = None  # Remove label from spatial processing
+    
+    # Apply crop/pad
+    croppad = CropPad(patch_size=patch_size)
+    data_dict = croppad(data_dict, metadata)
+    
+    # Apply additional augmentation based on preset (usually "none" for inference)
+    if stage2_preset == "basic" and split == "train":
+        from yucca.modules.data.augmentation.transforms import Spatial as SpatialTransform
+        from yucca.modules.data.augmentation.transforms import Gamma, AdditiveNoise, BiasField
+        
+        # Apply basic augmentation (same logic as _apply_stage2_basic_preset)
+        spatial_transform = SpatialTransform(
+            patch_size=patch_size,
+            data_key='image',
+            label_key='label',
+            crop=False,
+            cval='min',
+            order=3,
+            clip_to_input_range=True,
+            random_crop=False,
+            p_deform_per_sample=0.15,
+            deform_sigma=(12, 18),
+            deform_alpha=(150, 300),
+            p_rot_per_sample=0.5,
+            p_rot_per_axis=0.6,
+            x_rot_in_degrees=(-12.0, 12.0),
+            y_rot_in_degrees=(-12.0, 12.0),
+            z_rot_in_degrees=(-8.0, 8.0),
+            p_scale_per_sample=0.4,
+            scale_factor=(0.88, 1.12),
+            skip_label=True
+        )
+        data_dict = spatial_transform(data_dict)
+        
+        # Apply intensity augmentation with some probability
+        import random
+        if random.random() < 0.4:
+            gamma_transform = Gamma(
+                data_key='image',
+                gamma_range=(0.88, 1.12),
+                p_invert_image=0.0,
+                per_channel=True,
+                clip_to_input_range=True
+            )
+            data_dict = gamma_transform(data_dict)
+    
+    # For inference, typically use "none" preset (deterministic, no augmentation)
+    # The crop/pad step above is always applied regardless of preset
+    
+    # Restore label
+    data_dict["label"] = original_label
+    
+    # Convert to torch tensors
+    import torch
+    data_dict["image"] = torch.from_numpy(data_dict["image"]).float()
+    
+    # Extract modalities
+    if data_dict["image"].ndim == 4 and data_dict["image"].shape[0] >= 2:
+        t1_tensor = data_dict["image"][0:1]  # [1, D, H, W]
+        t2_tensor = data_dict["image"][1:2]  # [1, D, H, W]
+    else:
+        raise ValueError(f"Unexpected image shape: {data_dict['image'].shape}. Expected 4D tensor with at least 2 modalities.")
+    
+    return t1_tensor, t2_tensor
 
 
 

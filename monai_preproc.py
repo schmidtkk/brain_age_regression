@@ -290,11 +290,15 @@ def make_loaders(
 
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        persistent_workers=True if num_workers > 0 else False,
+        prefetch_factor=4 if num_workers > 0 else None
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=True,
+        persistent_workers=True if num_workers > 0 else False,
+        prefetch_factor=4 if num_workers > 0 else None
     )
     return train_loader, val_loader
 
@@ -332,7 +336,12 @@ def make_infer_loader(
 ):
     tf = make_infer_transforms(img_keys, target_spacing, patch_size, out_key="image")
     ds = Dataset(data=infer_items, transform=tf)
-    return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
+    return DataLoader(
+        ds, batch_size=batch_size, shuffle=False, 
+        num_workers=num_workers, pin_memory=True,
+        persistent_workers=True if num_workers > 0 else False,
+        prefetch_factor=4 if num_workers > 0 else None
+    )
 
 
 # ---------------------------
